@@ -1,0 +1,227 @@
+#reader {
+  --reader-paper: #16171b;
+  --reader-panel: #23252d;
+  --reader-ink: #f7f3ed;
+  --reader-muted: #bcbac5;
+  --reader-line: #3b3d48;
+  --reader-accent: #f4bb83;
+  background: var(--reader-paper);
+  color: var(--reader-ink);
+}
+
+#reader[data-reader-paper="light"] {
+  --reader-paper: #eeeef2;
+  --reader-panel: #fff;
+  --reader-ink: #222128;
+  --reader-muted: #55535f;
+  --reader-line: #d9d8e1;
+  --reader-accent: #934a25;
+}
+
+#reader[data-reader-paper="sepia"] {
+  --reader-paper: #e7d7b8;
+  --reader-panel: #f8eed9;
+  --reader-ink: #332719;
+  --reader-muted: #64513a;
+  --reader-line: #d0bea0;
+  --reader-accent: #8b482c;
+}
+
+#reader nav, #reader #chapterBar, #readerPageControls {
+  background: var(--reader-panel);
+  color: var(--reader-ink);
+  border-color: var(--reader-line);
+}
+
+#reader nav {
+  display: grid;
+  grid-template-columns: 48px minmax(0, 1fr) 48px;
+  align-items: center;
+  gap: 8px;
+  padding: 5px max(8px, calc((100% - 720px) / 2));
+}
+
+.readerTitle { min-width: 0; display: grid; gap: 3px; }
+.readerTitle strong, .readerTitle span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.readerTitle span { font-size: 12px; color: var(--reader-muted); }
+.readerIcon {
+  display: grid;
+  place-items: center;
+  width: 48px;
+  min-height: 44px;
+  background: transparent;
+  color: inherit;
+  font-size: 26px;
+  padding: 0;
+}
+
+#reader #chapterBar {
+  padding: 3px max(10px, calc((100% - 720px) / 2));
+}
+
+#reader #chapterBar button { background: transparent; color: inherit; }
+#reader #chapterBar #finishTitle { color: var(--reader-accent); font-size: 12px; line-height: 1.15; max-width: 105px; padding-inline: 6px; }
+#reader #chapterBar .chapterList { min-width: 0; grid-template-columns: minmax(0, 1fr); text-align: center; }
+#reader #chapterBar .chapterList strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#reader #chapterBar .chapterList span { color: var(--reader-muted); }
+#reader .page { background: var(--reader-paper); }
+#reader .divider, #reader .note { color: var(--reader-muted); }
+
+#reader.bookReader:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  height: 100dvh;
+  padding: 0;
+  overflow: hidden;
+}
+
+.bookReader #readerStage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.bookReader #strip { max-width: none; }
+.bookReader.hasBookPages #readerStage { overflow: hidden; }
+.bookReader.hasBookPages #strip {
+  width: 100%;
+  height: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  overscroll-behavior: contain;
+}
+
+.bookReader.hasBookPages #strip[data-spread="double"] {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: 2px;
+}
+/* Корешок (настройка «Разделитель»): страницы сходятся к нему, тень по краям; у Fold он ложится на сгиб.
+   Анимация листания рисует тот же корешок на canvas (reader.js, paintReaderGutter) */
+.bookReader[data-gutter="spine"].hasBookPages #strip[data-spread="double"] {
+  --gutter: clamp(14px, 2.4vw, 28px);
+  column-gap: var(--gutter);
+  background: linear-gradient(90deg, transparent calc(50% - var(--gutter) / 2),
+    rgb(0 0 0 / .55) calc(50% - var(--gutter) / 2), rgb(255 255 255 / .07) 50%,
+    rgb(0 0 0 / .55) calc(50% + var(--gutter) / 2), transparent calc(50% + var(--gutter) / 2));
+}
+
+.bookReader[data-direction="rtl"] #strip[data-spread="double"] { direction: rtl; }
+.bookReader #strip > .page, .bookReader.hasBookPages #strip > :not(.page) { display: none; }
+.bookReader #strip > .page[data-visible] {
+  display: grid;
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  direction: ltr;
+  grid-auto-rows: minmax(0, auto);
+  align-content: center;
+}
+.bookReader #strip > .page.loaded[data-visible] { display: block; }
+.bookReader .page:not(.loaded)::before {
+  content: '';
+  width: 22px;
+  height: 22px;
+  border: 2px solid var(--reader-line);
+  border-top-color: var(--reader-accent);
+  border-radius: 50%;
+  animation: readerSpin .8s linear infinite;
+  grid-area: 1 / 1;
+}
+.bookReader .page:has(button)::before { display: none; }
+@keyframes readerSpin { to { transform: rotate(1turn); } }
+
+.bookReader .page img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  object-fit: contain;
+  -webkit-user-drag: none;
+}
+.bookReader .page:not(.loaded) img { opacity: 0; }
+.bookReader .page.fillPage img { object-fit: cover; object-position: center; }
+.bookReader .page.fillPage { overflow: hidden; }
+.bookReader .page[data-visible="left"] img { object-position: right center; }
+.bookReader .page[data-visible="right"] img { object-position: left center; }
+.bookReader .page > button { max-width: 100%; }
+.pageError { margin: 5px 10px; color: var(--reader-muted); text-align: center; overflow-wrap: anywhere; }
+.pageAlternatives { display: none; }
+.bookReader .pageAlternatives { display: grid; justify-items: center; gap: 5px; }
+
+.bookReader #chapterBar { position: static; flex: none; }
+.bookReader.hasBookPages #more { display: none; }
+.bookReader:not(.hasBookPages) #more:not(.error) { order: 1; }
+#pageTurn { position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%; pointer-events: none; }
+
+#readerPageControls {
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr) auto 40px;
+  gap: 8px;
+  align-items: center;
+  flex: none;
+  border-top: 1px solid var(--reader-line);
+  padding: 0 max(8px, calc((100% - 720px) / 2));
+}
+
+#readerPageControls .readerIcon { width: 40px; }
+#reader[data-direction="rtl"] #readerPageControls { direction: rtl; }
+#readerPageControls output {
+  direction: ltr;
+  text-align: center;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--reader-muted);
+  min-width: 55px;
+}
+#readerProgress { width: 100%; min-width: 0; accent-color: var(--reader-accent); margin: 0; }
+#reader.immersive nav, #reader.immersive #readerPageControls, #reader.immersive #chapterBar { display: none; }
+#readerPageControls[hidden], #pageTurn[hidden] { display: none; }
+
+#readerSettings {
+  width: min(420px, calc(100% - 24px));
+  max-height: calc(100% - 24px);
+  padding: 17px 19px 21px;
+  border-radius: 20px;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+
+#readerSettings::backdrop { background: #101016a8; }
+.readerSettingsHead { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.readerSettingsHead h2 { margin: 0; font-size: 20px; }
+#readerSettings form { display: grid; gap: 10px; margin-top: 8px; }
+#readerSettings label { display: grid; grid-template-columns: 1fr 1.15fr; align-items: center; gap: 8px; font-size: 14px; }
+#readerSettings select {
+  width: 100%;
+  min-height: 44px;
+  padding: 6px 9px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  font: inherit;
+  color: var(--ink);
+  background: var(--soft);
+}
+#readerSettings select:disabled { opacity: .5; }
+
+@media (min-width: 700px) and (orientation: landscape) {
+  .bookReader #readerBottom:has(#readerPageControls:not([hidden])) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(260px, 36%);
+    background: var(--reader-panel);
+  }
+  .bookReader #readerPageControls, #reader.bookReader #chapterBar {
+    padding-inline: 10px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bookReader .page:not(.loaded)::before { animation: none; }
+}

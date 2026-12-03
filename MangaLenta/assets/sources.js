@@ -34,10 +34,13 @@ function reply(id,body,url,error){
 }
 const mirrorOrigins=[
   ['https://desu.uno','https://desu.me'],
-  ['https://readmanga.live','https://readmanga.me'],
+  // readmanga.live/.me с ноября 2026 не отвечают; 3.readmanga.ru — рабочее зеркало (поиск и главы проверены)
+  ['https://readmanga.live','https://3.readmanga.ru','https://readmanga.me'],
   ['https://api.cdnlibs.org','https://api.lib.social']
 ];
-const activeOrigins=new Map();
+// Рабочее зеркало помним между запусками: иначе первый запрос каждый раз ждёт таймаута мёртвого основного домена
+const activeOrigins=new Map((()=>{try{const v=JSON.parse(localStorage.getItem('activeOrigins')||'[]');return Array.isArray(v)?v.filter(p=>mirrorOrigins.some(g=>g[0]===p[0]&&g.includes(p[1]))):[];}catch{return [];}})());
+function rememberOrigin(primary,host){if(host)activeOrigins.set(primary,host);else activeOrigins.delete(primary);try{localStorage.setItem('activeOrigins',JSON.stringify([...activeOrigins]));}catch{}}
 function onOrigin(url,origin){const u=new URL(url);return origin+u.pathname+u.search+u.hash;}
 function usesGroupReader(name){return name==='ReadManga';}
 function workingUrl(url){
@@ -51,31 +54,33 @@ async function request(url,ref='',site=''){
   const primary=group[0],active=activeOrigins.get(primary);
   const preferred=active||origin;
   const attempts=[preferred,...group.filter(v=>v!==preferred)];
-  let last;
+  let last,missing;
   for(const host of attempts){
     const referer=ref&&group.includes(new URL(ref).origin)?onOrigin(ref,host):workingUrl(ref);
     try{
       const response=await fetchOne(onOrigin(url,host),referer,site);
-      if(primary==='https://readmanga.live'&&/^\s*NOT FOUND(?: IN THE ADDRESS)?\s*$/i.test(response.body))throw Error('IOException: зеркало не вернуло страницу');
+      if(primary==='https://readmanga.live'&&isMissingPage(response.body))throw Error('HTTP 404');
       response.finalUrl=response.url;
       if(response.url&&group.includes(new URL(response.url).origin))response.url=onOrigin(response.url,primary);
-      activeOrigins.set(primary,host);return response;
+      rememberOrigin(primary,host);return response;
     }catch(e){
       const transient=/UnknownHost|ConnectException|Socket(?:Timeout)?Exception|IOException|Timeout|SSL|Время ожидания|HTTP (?:408|500|502|503|504)\b/i.test(e.message);
-      if(e.access){activeOrigins.set(primary,host);throw e;}
-      if(primary==='https://readmanga.live'&&host!==attempts.at(-1)&&/HTTP 404/.test(e.message)&&new URL(url).pathname.startsWith('/search/')){last=e;continue;}
+      if(e.access){rememberOrigin(primary,host);throw e;}
+      if(primary==='https://readmanga.live'&&/HTTP 404\b/.test(e.message)){missing=e;continue;}
       if((/HTTP \d{3}/.test(e.message)&&!/HTTP (?:408|500|502|503|504)\b/.test(e.message))||!transient)throw e;
       last=e;
     }
   }
-  activeOrigins.delete(primary);
+  if(missing)throw missing;
+  rememberOrigin(primary,null);
   throw Object.assign(Error('Не удалось подключиться: '+attempts.map(x=>new URL(x).hostname).join(', ')),{mirrorsDown:true,cause:last});
 }
-function fetchOne(url,ref='',site=''){
+function fetchOne(url,ref='',site='',senkuroBody){
   return new Promise((resolve,reject)=>{
     const id=++seq;
     const timer=setTimeout(()=>{pending.delete(id);reject(Error('Время ожидания истекло · '+new URL(url).hostname));},45000);
-    pending.set(id,{resolve,reject,timer,chunks:[]});App.fetch(id,url,ref,site);
+    pending.set(id,{resolve,reject,timer,chunks:[]});
+    if(senkuroBody)App.fetchSenkuro(id,senkuroBody);else App.fetch(id,url,ref,site);
   });
 }
 const enc=encodeURIComponent;
@@ -95,11 +100,19 @@ function tenPointRating(value,maximum,count){
   if(!Number.isFinite(score)||!Number.isFinite(scale)||score<=0||scale<=0||score>scale||(count!=null&&numeric(count)<=0))return null;
   return 10*score/scale;
 }
-function publication(year,kind){
+function publicationStatus(value){
+  const label=String(value?.label||value?.name||value||'').trim().toLowerCase().replace(/ё/g,'е');
+  if(/^(?:ongoing|releasing|publishing|serializing|выходит|выпускается|онгоинг)(?:\s+с\s+\d{4}(?:\s+г\.?)?)?$/.test(label))return 'ongoing';
+  if(/^(?:completed|complete|finished|released|ended|завершен[ао]?|закончен[ао]?|издан[ао]?|выпущен[ао]?|выпуск завершен)$/.test(label))return 'completed';
+  if(/^(?:hiatus|paused|приостановлен[ао]?|на паузе)$/.test(label))return 'hiatus';
+  if(/^(?:cancelled|canceled|отменен[ао]?|прекращен[ао]?)$/.test(label))return 'cancelled';
+}
+function publication(year,kind,status){
   const y=String(year||'').match(/^(?:18|19|20)\d{2}(?=$|[-./])/);
   const raw=String(kind?.label||kind?.name||kind||'').toLowerCase().trim();
   const type={manga:'манга',manhwa:'манхва',manhua:'маньхуа',comic:'комикс',oel:'комикс',манга:'манга',манхва:'манхва',маньхуа:'маньхуа',комикс:'комикс'}[raw];
-  return {...(y?{year:Number(y[0])}:{}),...(type?{format:type}:{})};
+  const releaseStatus=publicationStatus(status);
+  return {...(y?{year:Number(y[0])}:{}),...(type?{format:type}:{}),...(releaseStatus?{releaseStatus}:{})};
 }
 function catalogueTitle(t){
   const names=strings([t.title,t.names||[]].flat(Infinity).filter(v=>typeof v==='string').flatMap(v=>v.split(/\s+\/\s+/)));
@@ -116,7 +129,7 @@ function documentMeta(p){
     if(!work)continue;
     const image=[work.image].flat()[0];
     cover=abs(image?.url||image?.contentUrl||image,p.url);
-    facts=publication(work.datePublished,work.bookFormat);
+    facts=publication(work.datePublished,work.bookFormat,work.creativeWorkStatus);
     const r=work.aggregateRating;
     if(r){ratingScale=Number(r.bestRating??5);rating=tenPointRating(r.ratingValue,ratingScale,r.ratingCount);}
     break;
@@ -141,7 +154,10 @@ async function json(url,ref='',site=''){
   return data;
 }
 function chapter(id,n,v='',label=''){
-  return {id:String(id),n:n==null?'':String(n),v:v==null?'':String(v),label:label||('Глава '+(n??'без номера'))};
+  // Сайты кладут в текст ссылки «Читать <название> - Том 1. Глава 1», а том мы и так пишем отдельно («Том 1 · …»)
+  let name=String(label||'').trim().replace(/^читать\s.*?\s[-–—]\s+(?=(?:том|глава)\s)/i,'');
+  if(v!=null&&v!=='')name=name.replace(new RegExp('^том\\s*'+String(v).replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+'(?![\\d.,]*\\d)\\s*[.,:·-]?\\s*','i'),'');
+  return {id:String(id),n:n==null?'':String(n),v:v==null?'':String(v),label:name||('Глава '+(n??'без номера'))};
 }
 function ordered(a){
   const coll=new Intl.Collator('ru',{numeric:true});
@@ -159,12 +175,12 @@ function requireComic(info){
 }
 const libAPI='https://api.cdnlibs.org/api/manga';
 const lib={name:'MangaLib',ref:'https://mangalib.me/',
-  async search(q){let r=await json(libAPI+'?site_id%5B%5D=1&q='+enc(q),this.ref,'1');return r.data.filter(x=>!excludedFormat(x)&&(!x.site_id||Number(x.site_id)===1)).map(x=>({id:x.slug_url,...publication(x.releaseDate||x.release_date,x.type),ratingScale:Number(x.rating?.bestRating??x.rating?.max??10),rating:tenPointRating(x.rating?.average,x.rating?.bestRating??x.rating?.max??10,x.rating?.votes),count:x.chapters_count,title:x.rus_name||x.name,cover:x.cover?.default||x.cover?.md,names:strings([x.name,x.eng_name,x.otherNames,x.other_names])}));},
+  async search(q){let r=await json(libAPI+'?site_id%5B%5D=1&q='+enc(q),this.ref,'1');return r.data.filter(x=>!excludedFormat(x)&&(!x.site_id||Number(x.site_id)===1)).map(x=>({id:x.slug_url,...publication(x.releaseDate||x.release_date,x.type,x.status),ratingScale:Number(x.rating?.bestRating??x.rating?.max??10),rating:tenPointRating(x.rating?.average,x.rating?.bestRating??x.rating?.max??10,x.rating?.votes),count:x.chapters_count,title:x.rus_name||x.name,cover:x.cover?.default||x.cover?.md,names:strings([x.name,x.eng_name,x.otherNames,x.other_names])}));},
   async chapters(t){let base=libAPI+'/'+enc(t.id);let r=await json(base+'/chapters',this.ref,'1');
     if(!t.rating&&r.data.length)try{
       const info=(await json(base+'?fields%5B%5D=rating',this.ref,'1')).data;
       if(info){const score=tenPointRating(info.rating?.average,info.rating?.bestRating??info.rating?.max??10,info.rating?.votes);
-        if(score){t.rating=score;t.ratingScale=Number(info.rating?.bestRating??info.rating?.max??10);}Object.assign(t,publication(info.releaseDate||info.release_date,info.type));}
+        if(score){t.rating=score;t.ratingScale=Number(info.rating?.bestRating??info.rating?.max??10);}Object.assign(t,publication(info.releaseDate||info.release_date,info.type,info.status));}
     }catch{}
     return cleanChapters(r.data.map(x=>{let b=x.branches?.find(b=>!b.is_locked)||x.branches?.[0];
       return chapter(base+'/chapter?number='+enc(x.number)+'&volume='+enc(x.volume)+(b?.branch_id?'&branch_id='+enc(b.branch_id):''),x.number,x.volume);
@@ -180,11 +196,11 @@ const re={name:'ReManga',ref:'https://remanga.org/',
     return rows.map(x=>x.title&&typeof x.title==='object'?x.title:x).filter(x=>!excludedFormat(x)).map(x=>({id:x.dir||x.slug,count:x.count_chapters||x.chapters_count,title:x.main_name||x.rus_name||x.en_name,names:strings([x.rus_name,x.en_name,x.another_name])}));},
   async chapters(t){
     let raw=await json(remAPI+'/titles/'+enc(t.id)+'/',this.ref);let info=raw.content??raw.results??raw.data??raw;
-    requireComic(info);Object.assign(t,metadata(info,this.ref),publication(info.issue_year,info.type));if(info.avg_rating){t.ratingScale=Number(info.bestRating??info.max_rating??10);t.rating=tenPointRating(info.avg_rating,t.ratingScale);}let branch=info.branches?.[0];if(!branch)throw Error('Не получена ветка перевода');
+    requireComic(info);Object.assign(t,metadata(info,this.ref),publication(info.issue_year,info.type,info.status));if(info.avg_rating){t.ratingScale=Number(info.bestRating??info.max_rating??10);t.rating=tenPointRating(info.avg_rating,t.ratingScale);}let branch=info.branches?.[0];if(!branch)throw Error('Не получена ветка перевода');
     let all=[],seen=new Set();
     for(let page=1;page<=250;page++){let r=await json(remAPI+'/titles/chapters/?branch_id='+branch.id+'&ordering=index&count=100&page='+page,this.ref);
       let rows=r.content??r.results??r.data;if(!Array.isArray(rows))throw Error('Не распознан список');
-      const fresh=rows.filter(x=>!seen.has(x.id));for(const x of fresh){seen.add(x.id);all.push(chapter(x.id,x.chapter,x.tome));}
+      const fresh=rows.filter(x=>!seen.has(x.id));for(const x of fresh){seen.add(x.id);all.push(chapter(x.id,x.chapter,x.tome,x.is_paid?'Глава '+x.chapter+' · платная':''));}
       if(!fresh.length||!rows.length||r.props?.next===null||rows.length<100)break;
     }return cleanChapters(all);
   },
@@ -197,6 +213,8 @@ const re={name:'ReManga',ref:'https://remanga.org/',
       const d=r.content??r.results??r.data??r;
       const urls=Array.isArray(d.pages)?d.pages.flat(Infinity).map(x=>abs(typeof x==='string'?x:x?.link||x?.url,this.ref)).filter(Boolean):[];
       if(urls.length)return urls;
+      // Платная глава приходит без страниц; раньше шли на старый API и показывали «HTTP 404»
+      if(d.is_paid)throw Error('Глава платная на ReManga');
     }
     throw Error('Страницы главы не найдены');
   }
@@ -205,6 +223,17 @@ async function html(url,ref){
   const r=await request(url,ref);const doc=new DOMParser().parseFromString(r.body,'text/html');
   if(/just a moment|проверка браузера|access denied|ddos.guard/i.test(doc.title))throw Error('Сайт запрашивает проверку браузера');
   return {doc,url:r.url,finalUrl:r.finalUrl||r.url,base:abs(doc.querySelector('base[href]')?.getAttribute('href'),r.url)||r.url,body:r.body};
+}
+function isMissingPage(text){
+  return /^(?:error\s+)?(?:404(?:\s*[.:–—-]\s*|\s+))?(?:not found(?: in the address)?|(?:глава|страница|произведение) не найден[ао]?)[.!]?$/i.test(text.trim().replace(/\s+/g,' '))||/^404$/.test(text.trim());
+}
+async function checkedSitePage(url,ref){
+  const page=await html(url,ref);
+  const heading=page.doc.querySelector('main h1,h1');
+  if((new URL(url).pathname!=='/'&&new URL(page.finalUrl).pathname==='/')||
+    [page.doc.title,heading?.textContent||'',page.doc.body.textContent].some(isMissingPage))throw Error('HTTP 404');
+  checkAccess(page.body,page.finalUrl||page.url);
+  return page;
 }
 function abs(s,base){if(typeof s!=='string'||!s.trim())return null;try{const u=new URL(s,base);return u.protocol==='https:'?u.href:null;}catch(e){return null;}}
 function titleLinks(page,selector,pattern){
@@ -314,7 +343,7 @@ function group(name,ref){
   source.search=async q=>{
     try{
       const r=await json(ref+'/search/suggestion?query='+enc(q),ref);
-      const allowed=new Set([new URL(ref).hostname,...(name==='ReadManga'?['readmanga.me','a.zazaza.me']:[])]);
+      const allowed=new Set([new URL(ref).hostname,...(name==='ReadManga'?['readmanga.me','3.readmanga.ru','a.zazaza.me']:[])]);
       return r.suggestions.filter(x=>x.link&&x.value&&!excludedFormat(x)&&!excludedTitle(x.value)).map(x=>({id:abs(x.link,ref),title:x.value,names:x.names||[]}))
         .filter(t=>t.id&&allowed.has(new URL(t.id).hostname)&&/^\/[^/]+\/?$/.test(new URL(t.id).pathname));
     }catch(e){if(e.mirrorsDown||e.sourceUnavailable||e.access)throw e;return searchHtml(q);}
@@ -327,6 +356,7 @@ const knownSeries=[
   {title:'Младший сын мастера меча',names:['Младший сын мечника','Swordmaster’s Youngest Son','Swordmaster’s Youngest Child','Geomsulmyeong-ga Magnaeadeul']},
   {title:'Я стал графским ублюдком',names:["Trash of the Count's Family","Lout of Count’s Family","Lout of Count's Family","Отброс графской семьи"]},
   {title:'Поднятие уровня в одиночку',names:['Solo Leveling','Только я возьму новый уровень','Я поднимаю уровень в одиночку','I Alone Level Up']},
+  {title:'Получеловек',format:'манга',names:['Ajin','Ajin: Demi-Human'],ambiguousNames:['Нелюдь']},
   {title:'Фогленд',names:['Fog Land','Fogland']}
 ];
 function knownTitle(q){return knownSeries.find(t=>titles(t).some(n=>normalizeTitle(n)===normalizeTitle(q)));}
@@ -504,7 +534,8 @@ function shiPublication(page){
   const spans=[...page.doc.querySelectorAll('span')];
   const year=spans.find(el=>/^год\s*:$/i.test(el.textContent.trim()))?.nextElementSibling?.textContent.trim();
   const kind=spans.find(el=>el.classList.contains('tracking-widest')&&publication(null,el.textContent).format)?.textContent;
-  return publication(year,kind);
+  const status=spans.find(el=>/^статус(?: тайтла)?\s*:$/i.test(el.textContent.trim()))?.nextElementSibling?.textContent;
+  return publication(year,kind,status);
 }
 const shi={name:'Manga-Shi',ref:'https://manga-shi.org',
   async search(q){
@@ -591,7 +622,105 @@ const hub={name:'MangaHub',ref:'https://mangahub.cc',
   }
 };
 
-const sources=[lib,re,group('ReadManga','https://readmanga.live'),mango,acomics,tl,desu,shi,hub];
+async function senkuroQuery(query,variables,field){
+  const url='https://api.senkuro.com/graphql';
+  const response=await fetchOne(url,'','',JSON.stringify({query,variables}));
+  const result=JSON.parse(response.body),value=field?result.data?.[field]:result.data;
+  if(value!=null)return value;
+  const reason=result.errors?.[0]?.message||'Senkuro не вернул данные';
+  checkAccess(reason);
+  throw Error(reason);
+}
+const senkuro={name:'Senkuro',ref:'https://senkuro.com',
+  titleUrl(id){return this.ref+'/manga/'+enc(id.split(',,')[1]);},
+  chapterUrl(c){
+    const [,title,,chapterSlug]=c.id.split(',,');
+    return this.ref+'/manga/'+enc(title)+'/chapters/'+enc(chapterSlug);
+  },
+  async search(q){
+    const result=await senkuroQuery(
+      'query Find($q:String){mangaTachiyomiSearch(query:$q){mangas{id slug titles{lang content} alternativeNames{content} cover{original{url}}}}}',
+      {q},'mangaTachiyomiSearch');
+    return (result.mangas||[]).filter(t=>t.id&&/^[\w-]+$/.test(t.slug)).map(t=>{
+      const russian=t.titles?.find(n=>n.lang?.toLowerCase()==='ru')?.content;
+      const names=strings([russian,t.titles?.map(n=>n.content),t.alternativeNames?.map(n=>n.content)]);
+      return {id:t.id+',,'+t.slug,title:names[0],names,cover:abs(t.cover?.original?.url,this.ref)};
+    }).filter(t=>t.title&&!excludedTitle(t.title));
+  },
+  async chapters(t){
+    const [mangaId]=t.id.split(',,');
+    const data=await senkuroQuery(
+      'query Chapters($mangaId:ID!){info:mangaTachiyomiInfo(mangaId:$mangaId){type status} mangaTachiyomiChapters(mangaId:$mangaId){message chapters{id slug name number volume}}}',
+      {mangaId});
+    const result=data.mangaTachiyomiChapters;
+    if(!result)throw Error('Senkuro не вернул список глав');
+    Object.assign(t,publication(null,data.info?.type,data.info?.status));
+    if(!result.chapters?.length&&result.message){checkAccess(result.message);throw Error(result.message);}
+    return cleanChapters((result.chapters||[]).filter(c=>c.id&&/^[\w-]+$/.test(c.slug)&&c.number!=null).map(c=>
+      chapter(t.id+',,'+c.id+',,'+c.slug,c.number,c.volume,c.name?'Глава '+c.number+' · '+c.name:'')));
+  },
+  async pages(c){
+    const [mangaId,,chapterId]=c.id.split(',,');
+    const result=await senkuroQuery(
+      'query Pages($mangaId:ID!,$chapterId:ID!){mangaTachiyomiChapterPages(mangaId:$mangaId,chapterId:$chapterId){pages{url}}}',
+      {mangaId,chapterId},'mangaTachiyomiChapterPages');
+    c.readerRef=this.chapterUrl(c);
+    return (result.pages||[]).map(p=>abs(p.url,this.ref)).filter(Boolean);
+  }
+};
+const mangaPoisk={
+  name:'МангаПоиск',ref:'https://mangapoisk.me',
+  async search(q){
+    if(q.length<3)return [];
+    const p=await html(this.ref+'/search?q='+enc(q),this.ref);
+    checkAccess(p.body,p.url);
+    return unique([...p.doc.querySelectorAll('article.card')].map(card=>{
+      const link=card.querySelector('a.card-about[href]');
+      const id=abs(link?.getAttribute('href'),p.url);
+      if(!id||new URL(id).origin!==this.ref||!/^\/manga\/[^/]+\/?$/.test(new URL(id).pathname))return null;
+      const names=strings([card.querySelector('.card-title,.entry-title')?.textContent.split(/\s*\/\s*/)]);
+      const image=card.querySelector('a img');
+      const cover=abs(image?.getAttribute('data-src')||image?.getAttribute('src'),p.url);
+      return names.length?{id,title:names[0],names,cover}:null;
+    }).filter(t=>t&&!excludedTitle(t.title)),t=>t.id);
+  },
+  async chapters(t){
+    const title=new URL(t.id);
+    title.searchParams.set('tab','chapters');
+    const p=await checkedSitePage(title.href,this.ref);
+    Object.assign(t,documentMeta(p));
+    const status=[...p.doc.querySelectorAll('span')].map(el=>el.textContent.trim())
+      .find(value=>/^статус\s*:\s*\S/i.test(value));
+    Object.assign(t,publication(null,null,status?.replace(/^статус\s*:\s*/i,'')));
+    const list=t.id.replace(/\/$/,'')+'/chaptersList';
+    const first=await checkedSitePage(list,p.url);
+    const rows=[];
+    const collect=page=>{
+      for(const item of page.doc.querySelectorAll('.chapter-item')){
+        const link=item.querySelector('a[href]');
+        const id=abs(link?.getAttribute('href'),page.url);
+        const label=item.querySelector('.chapter-title')?.textContent.trim()||'';
+        if(!id||new URL(id).origin!==this.ref||!label)continue;
+        const n=label.match(/глава\s*([\d.,]+)/i)?.[1];
+        const v=label.match(/том\s*(\d+)/i)?.[1];
+        rows.push(chapter(id,n,v,label));
+      }
+    };
+    collect(first);
+    const pageNumbers=[...first.doc.querySelectorAll('li.page-item')].map(item=>Number(item.textContent.trim()));
+    const last=Math.max(1,...pageNumbers.filter(Number.isInteger));
+    for(let index=2;index<=last;index++)collect(await checkedSitePage(list+'?page='+index,p.url));
+    if(!rows.length)throw Error('Список глав недоступен');
+    return cleanChapters(rows);
+  },
+  async pages(c){
+    const p=await checkedSitePage(c.id,this.ref);
+    c.readerRef=p.finalUrl;
+    return [...new Set([...p.doc.querySelectorAll('img.page-image')].map(img=>
+      abs(img.getAttribute('data-src')||img.getAttribute('src'),p.url)).filter(Boolean))];
+  }
+};
+const sources=[lib,re,group('ReadManga','https://readmanga.live'),mango,acomics,tl,desu,shi,hub,senkuro,mangaPoisk];
 const searchCache=new Map();
 function lookup(s,q){
   const key=s.name+'|'+normalizeTitle(q),now=Date.now(),hit=searchCache.get(key);
@@ -602,6 +731,7 @@ function lookup(s,q){
   return promise;
 }
 function publicTitle(s,t){
+  if(s.titleUrl)return s.titleUrl(t.id);
   if(s===lib)return 'https://mangalib.org/ru/manga/'+enc(t.id);
   if(s===re)return 'https://recomics.org/manga/'+enc(t.id)+'/main';
   return /^https:\/\//.test(t.id)?t.id:null;

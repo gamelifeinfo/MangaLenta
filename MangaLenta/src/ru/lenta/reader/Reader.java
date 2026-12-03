@@ -11,6 +11,7 @@ import org.json.JSONObject;
 
 public class Reader extends Activity {
     static final String ORIGIN="https://reader.invalid/";
+    static final String SENKURO_API="https://api.senkuro.com/graphql";
     final ExecutorService workers=Executors.newFixedThreadPool(6);
     WebView web;
     android.widget.LinearLayout sitePanel;
@@ -79,7 +80,7 @@ public class Reader extends Activity {
                             public void close()throws IOException{try{super.close();}finally{c.disconnect();}}
                         });
                     }
-                    if(!p.matches("/(index\\.html|ui\\.js|sources\\.js|style\\.css)"))throw new IOException();
+                    if(!p.matches("/(index\\.html|ui\\.js|reader\\.js|sources\\.js|style\\.css|reader\\.css)"))throw new IOException();
                     return new WebResourceResponse(p.endsWith("js")?"application/javascript":p.endsWith("css")?"text/css":"text/html","utf-8",getAssets().open(p.substring(1)));
                 }catch(Exception ex){
                     String target=r.getUrl().getQueryParameter("u");
@@ -95,6 +96,9 @@ public class Reader extends Activity {
         HttpFailure(int code,String detail){super("HTTP "+code);this.detail=detail;}
     }
     HttpURLConnection connect(String target,String ref,String site)throws IOException{
+        return connect(target,ref,site,null);
+    }
+    HttpURLConnection connect(String target,String ref,String site,byte[] payload)throws IOException{
         URL url=new URL(target);
         for(int hop=0;hop<5;hop++){
             if(!"https".equals(url.getProtocol())||url.getUserInfo()!=null||(url.getPort()!=-1&&url.getPort()!=443))throw new IOException("Неподдерживаемый адрес");
@@ -105,8 +109,17 @@ public class Reader extends Activity {
             c.setRequestProperty("User-Agent","Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/130.0 Mobile Safari/537.36");
             if(ref!=null&&ref.startsWith("https://"))c.setRequestProperty("Referer",ref);
             if("1".equals(site))c.setRequestProperty("Site-Id",site);
+            if(payload!=null){
+                c.setRequestMethod("POST");
+                c.setRequestProperty("Content-Type","application/json; charset=utf-8");
+                c.setRequestProperty("Accept","application/json");
+                c.setDoOutput(true);
+                c.setFixedLengthStreamingMode(payload.length);
+                try(OutputStream out=c.getOutputStream()){out.write(payload);}
+                catch(IOException e){c.disconnect();throw e;}
+            }
             int code=c.getResponseCode();
-            if(code>=300&&code<400&&c.getHeaderField("Location")!=null){url=new URL(url,c.getHeaderField("Location"));c.disconnect();continue;}
+            if(payload==null&&code>=300&&code<400&&c.getHeaderField("Location")!=null){url=new URL(url,c.getHeaderField("Location"));c.disconnect();continue;}
             if(code<200||code>=300){
                 String detail="";
                 try(InputStream stream=c.getErrorStream()){
@@ -244,10 +257,17 @@ public class Reader extends Activity {
         }
         @JavascriptInterface public String imageError(String target){return imageErrors.get(target);}
         @JavascriptInterface public void fetch(int id,String url,String ref,String site){
+            fetchResponse(id,url,ref,site,null);
+        }
+        @JavascriptInterface public void fetchSenkuro(int id,String body){
+            if(body==null||body.length()>4096)return;
+            fetchResponse(id,SENKURO_API,"https://senkuro.com/","",body.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
+        private void fetchResponse(int id,String url,String ref,String site,byte[] payload){
             workers.execute(()->{
                 String body="",resolved="",error="";
                 try{
-                    HttpURLConnection c=connect(url,ref,site);
+                    HttpURLConnection c=connect(url,ref,site,payload);
                     try(BufferedInputStream raw=new BufferedInputStream(c.getInputStream());ByteArrayOutputStream out=new ByteArrayOutputStream()){
                         if("image-check".equals(site)){
                             byte[] prefix=new byte[512];int size=0;
