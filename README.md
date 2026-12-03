@@ -1,3 +1,4 @@
+<img width="1672" height="941" alt="МангаЛента — стильная читалка манги" src="https://github.com/user-attachments/assets/4eb16d7d-597a-43ab-b6eb-2d3c34ecf9ac" />
 # МангаЛента
 
 Читалка манги, манхвы и маньхуа для Android 8 и новее. Ищет по нескольким каталогам, показывает доступные главы и сохраняет историю и закладки на устройстве. APK для установки находится в [Releases](https://github.com/gamelifeinfo/MangaLenta/releases).
