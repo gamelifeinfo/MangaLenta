@@ -1,6 +1,12 @@
 'use strict';
 let navigationVersion=0;
 const $=id=>document.getElementById(id);
+// История, закладки и место чтения: при переполнении хранилища выкидываем превью обложек (их можно скачать заново)
+// и пишем ещё раз — иначе прогресс чтения молча перестаёт сохраняться
+function store(key,value){
+  try{localStorage.setItem(key,value);}
+  catch{for(const k of Object.keys(localStorage))if(k.startsWith('thumb:'))localStorage.removeItem(k);try{localStorage.setItem(key,value);}catch{}}
+}
 function setTheme(dark){
   document.documentElement.dataset.theme=dark?'dark':'light';
   $('themeGlyph').textContent=dark?'☀':'☾';$('themeLabel').textContent=dark?'Светлая тема':'Тёмная тема';
@@ -39,7 +45,7 @@ function ensureThumbnail(t){
         const data=canvas.toDataURL('image/jpeg',0.77);
         try{localStorage.setItem(key,data);}catch{}
         if(savedTitles.includes(t)){
-          t.cover=url;localStorage.setItem('savedTitles',JSON.stringify(savedTitles));
+          t.cover=url;store('savedTitles',JSON.stringify(savedTitles));
         }
         return data;
       }catch{return null;}
@@ -64,10 +70,28 @@ function ensureThumbnail(t){
   })().finally(()=>thumbnailJobs.delete(t));
   thumbnailJobs.set(t,job);return job;
 }
+function putOnShelf(t,shelf){
+  const i=savedIndex(t);
+  const format=t.format||profileFor(t).format||knownTitle(t.title)?.format;
+  if(i>=0){
+    const item=savedTitles[i];
+    if(shelf===completedShelf&&item.shelf!==shelf)item.completedAt=Date.now();
+    item.shelf=shelf;
+    if(format)item.format=format;
+  }
+  else{
+    const poster=titles(t).some(n=>normalizeTitle(n)===overviewKey)?$('poster').getAttribute('src'):null;
+    const item={title:t.title,names:titles(t),shelf,format,cover:(poster?.startsWith('/page?')?poster:null)||t.savedCover||null};
+    if(shelf===completedShelf)item.completedAt=Date.now();
+    savedTitles.unshift(item);
+    ensureThumbnail(item);
+  }
+  store('savedTitles',JSON.stringify(savedTitles));
+}
 function bindSave(button,t){
   button.refresh=()=>bindSave(button,t);
   const active=savedIndex(t)>=0;
-  button.hidden=false;button.textContent=active?'✓ В закладках':'+ В закладки';button.setAttribute('aria-pressed',String(active));
+  button.hidden=false;button.textContent=active?'✓ '+(savedTitles[savedIndex(t)].shelf||shelves[0]):'+ В закладки';button.setAttribute('aria-pressed',String(active));
   if(button.id==='saveOverview'){button.setAttribute('aria-label',active?'Убрать из закладок':'Добавить в закладки');button.title=button.getAttribute('aria-label');}
   button.setAttribute('aria-label',active?'Изменить группу закладки':'Добавить в закладки');
   button.title=button.getAttribute('aria-label');
@@ -76,12 +100,7 @@ function bindSave(button,t){
     openInfo(i<0?'Добавить в закладки':'Группа закладки', body=>{
       for(const shelf of shelves){
         const choice=action(shelf,()=>{
-          if(i>=0)savedTitles[i].shelf=shelf;
-          else{
-            const poster=titles(t).some(n=>normalizeTitle(n)===overviewKey)?$('poster').getAttribute('src'):null;
-            const item={title:t.title,names:titles(t),shelf,cover:(poster?.startsWith('/page?')?poster:null)||t.savedCover||null};
-            savedTitles.unshift(item);ensureThumbnail(item);
-          }
+          putOnShelf(t,shelf);
           finish();
         },'shelfChoice');
         choice.setAttribute('aria-pressed',String(i>=0&&(savedTitles[i].shelf||shelves[0])===shelf));
@@ -91,7 +110,7 @@ function bindSave(button,t){
         savedTitles.splice(i,1);finish();
       },'shelfRemove'));
       function finish(){
-        localStorage.setItem('savedTitles',JSON.stringify(savedTitles));
+        store('savedTitles',JSON.stringify(savedTitles));
         $('infoDialog').close();bindSave(button,t);
       }
     });
@@ -116,7 +135,7 @@ function loadSavedTotal(snap){
     const rows=await source.chapters({id:snap.id,title:snap.title,webReader:snap.web===true});
     if(rows.length&&library.some(entry=>entry.snap===snap)){
       const delta=snap.total==null?0:Math.max(0,rows.length-snap.total);
-      if(snap.total!==rows.length){snap.total=rows.length;localStorage.setItem('readingHistory',JSON.stringify(library));}
+      if(snap.total!==rows.length){snap.total=rows.length;store('readingHistory',JSON.stringify(library));}
       return delta;
     }
   })().catch(()=>{}).finally(()=>pendingTotals.delete(snap));
@@ -130,7 +149,7 @@ function thumbnailObserver(){
   },{rootMargin:'180px'});
 }
 const savedThumbObserver=thumbnailObserver(),historyThumbObserver=thumbnailObserver();
-function titleThumbnail(t,observer){
+function titleThumbnail(t,observer,sharp){
   const thumb=text('span',t.title.slice(0,1),'savedThumb');
   thumb.setAttribute('aria-hidden','true');
   thumb.thumbObserver=observer;
@@ -138,12 +157,14 @@ function titleThumbnail(t,observer){
     const img=new Image();img.alt='';
     img.onload=()=>thumb.replaceChildren(img);
     if(t.cover?.startsWith('/page?'))img.src=t.cover;
+    if(sharp&&img.getAttribute('src')){img.onerror=()=>ensureThumbnail(t).then(url=>{if(url)img.src=url;});return;}
     ensureThumbnail(t).then(url=>{if(url&&img.getAttribute('src')!==url)img.src=url;});
   };
   observer.observe(thumb);
   return thumb;
 }
-const shelves=['Читаю','Буду читать','Дроп'];
+const completedShelf='Прочитано';
+const shelves=['Читаю','Буду читать',completedShelf,'Дроп'];
 let selectedShelf=shelves[0];
 function renderSaved(){
   const tabs=$('shelves');tabs.replaceChildren();
@@ -177,6 +198,97 @@ function renderSaved(){
   }
 }
 $('savedToggle').onclick=()=>{selectedShelf=shelves[0];renderSaved();show('saved');};
+const trophyFormats=new Map([
+  ['all','Все'],['манга','Манга'],['манхва','Манхва'],['маньхуа','Маньхуа'],['комикс','Комиксы'],['other','Другое']
+]);
+const trophyObserver=thumbnailObserver();
+let trophyFormat='all',trophyWidth=0,trophyPick=null;
+function trophyBookFormat(t){
+  return publication(null,t.format||profileFor(t).format||knownTitle(t.title)?.format).format||'other';
+}
+function titleHash(t){let h=0;for(const c of normalizeTitle(t.title))h=(h*31+c.codePointAt(0))>>>0;return h;}
+// Корешок: ширина от числа глав, высота чуть гуляет, цвет — из обложки (картинка под тонировкой)
+function trophySpine(book,selected){
+  const hash=titleHash(book),chapters=latestReading(book)?.total||0;
+  const spine=action('',()=>pickTrophy(book),'spine');spine.book=book;
+  spine.type='button';spine.setAttribute('aria-pressed',String(selected));
+  spine.setAttribute('aria-label',catalogueTitle(book).title);
+  spine.style.setProperty('--w',Math.round(chapters?Math.min(46,28+chapters/10):30+hash%9)+'px');
+  spine.style.setProperty('--h',(160+hash%22)+'px');
+  spine.style.setProperty('--hue',hash%360);
+  const art=text('span','','spineArt');art.append(titleThumbnail(book,trophyObserver,true));
+  spine.append(art,text('b',catalogueTitle(book).title));
+  if(chapters)spine.append(text('i',String(chapters)));
+  return spine;
+}
+// Выбранная книга — объёмная, обложкой к зрителю. Манга переплетена справа, остальное — слева
+function trophyFeature(book){
+  const box=text('section','','trophyFeature');box.setAttribute('aria-live','polite');
+  const volume=text('span','',trophyBookFormat(book)==='манга'?'trophyVolume rtl':'trophyVolume');
+  const snap=latestReading(book),chapters=snap?.total||0;
+  volume.style.setProperty('--book-depth',Math.round(Math.min(34,Math.max(16,12+chapters/8)))+'px');
+  const cover=text('span','','bookCover');cover.append(titleThumbnail(book,trophyObserver,true));
+  const spine=text('span','','bookSpine');spine.append(text('b',catalogueTitle(book).title));
+  volume.append(text('span','','bookBack'),text('span','','bookPages'),text('span','','bookTop'),spine,cover);
+  const info=text('div','','trophyInfo');
+  info.append(text('h2',catalogueTitle(book).title));
+  const format=trophyBookFormat(book),facts=format==='other'?[]:[trophyFormats.get(format)];
+  if(chapters)facts.push(chapters+' '+{one:'глава',few:'главы',many:'глав'}[new Intl.PluralRules('ru').select(chapters)]);
+  if(book.completedAt)facts.push('дочитано '+new Date(book.completedAt).toLocaleDateString('ru',{day:'numeric',month:'long',year:'numeric'}));
+  info.append(text('p',facts.join(' · '),'trophyFacts'));
+  const actions=text('div','','trophyActions');
+  if(snap&&readingSource(snap))actions.append(action('Перечитать',()=>resumeAt(snap,'trophy'),'trophyPrimary'));
+  actions.append(action('Главы',()=>searchStory(book),'trophySecondary'));
+  info.append(actions);
+  box.append(volume,info);
+  return box;
+}
+function pickTrophy(book){
+  trophyPick=book;
+  const room=$('trophyRoom'),feature=trophyFeature(book);
+  room.querySelector('.trophyFeature').replaceWith(feature);
+  for(const spine of room.querySelectorAll('.spine'))spine.setAttribute('aria-pressed',String(spine.book===book));
+  if(feature.getBoundingClientRect().top<0)feature.scrollIntoView({block:'start',behavior:'smooth'});
+}
+function renderTrophy(){
+  const room=$('trophyRoom');
+  trophyObserver.disconnect();
+  const completed=savedTitles.filter(t=>t.shelf===completedShelf).sort((a,b)=>(b.completedAt||0)-(a.completedAt||0));
+  const books=completed.filter(t=>trophyFormat==='all'||trophyBookFormat(t)===trophyFormat);
+  const count=completed.length;
+  $('trophyCount').textContent=count+' '+{one:'тайтл',few:'тайтла',many:'тайтлов'}[new Intl.PluralRules('ru').select(count)];
+  for(const filter of $('trophyFilters').children)filter.setAttribute('aria-pressed',String(filter.dataset.format===trophyFormat));
+  room.replaceChildren();
+  trophyWidth=room.clientWidth;
+  if(!books.length){
+    const empty=text('div','','trophyEmpty');
+    empty.append(text('p',count?'В этой категории пока пусто.':'Дочитай тайтл до конца — он встанет сюда корешком наружу.'));
+    empty.append(count?action('Все тайтлы',()=>{trophyFormat='all';renderTrophy();},'trophySecondary'):
+      action('Открыть историю',openHistory,'trophySecondary'));
+    room.append(empty,text('div','','shelfRow shelfEmpty'));
+    return;
+  }
+  if(!books.includes(trophyPick))trophyPick=books[0];
+  room.append(trophyFeature(trophyPick));
+  // раскладка по полкам: корешки разной ширины, переносим по сумме ширин
+  const usable=trophyWidth-28;let row=null,used=Infinity;
+  for(const book of books){
+    const spine=trophySpine(book,book===trophyPick),w=parseFloat(spine.style.getPropertyValue('--w'))+2;
+    if(used+w>usable){row=text('ul','','shelfRow');room.append(row);used=0;}
+    const slot=text('li','');slot.append(spine);row.append(slot);used+=w;
+  }
+}
+function openTrophy(){
+  if(!$('trophyFilters').children.length)for(const [key,label] of trophyFormats){
+    const filter=action(label,()=>{trophyFormat=key;renderTrophy();},'trophyFilter');
+    filter.dataset.format=key;$('trophyFilters').append(filter);
+  }
+  show('trophy');renderTrophy();
+}
+$('trophyToggle').onclick=$('homeTrophy').onclick=openTrophy;
+new ResizeObserver(()=>{
+  if(screen==='trophy'&&Math.abs(trophyWidth-$('trophyRoom').clientWidth)>8)renderTrophy();
+}).observe($('trophyRoom'));
 function syncClear(){$('clearQuery').hidden=!$('query').value.length;}
 $('clearQuery').onclick=()=>{goHome();$('query').focus();};
 let overviewKey='',overviewToken=0,currentIndex=0,coverTimer,coverBatch=0;
@@ -196,9 +308,20 @@ function setDescriptionExpanded(expanded){
 }
 $('storyToggle').onclick=()=>setDescriptionExpanded($('storyFull').hidden);
 function metaLine(t){return [t.year,t.format].filter(Boolean).join(', ');}
-function setSeriesMeta(t){
+const releaseLabels={ongoing:'Выходит',completed:'Завершён',hiatus:'На паузе',cancelled:'Прекращён'};
+let releaseStatusPriority=-1;
+function displayReleaseStatus(element,value){
+  element.textContent=releaseLabels[publicationStatus(value)]||'';
+  element.hidden=!element.textContent;
+}
+function setSeriesMeta(t,priority=1){
   const el=$('seriesMeta');if(t.year)el.dataset.year=t.year;if(t.format)el.dataset.format=t.format;
   el.textContent=metaLine(el.dataset);el.hidden=!el.textContent;
+  if(publicationStatus(t.releaseStatus)&&priority>=releaseStatusPriority){
+    releaseStatusPriority=priority;
+    el.dataset.releaseStatus=t.releaseStatus;
+  }
+  displayReleaseStatus($('seriesStatus'),el.dataset.releaseStatus);
 }
 function scoreText(score){return score==null?'Оценок пока нет':'★ '+score.toLocaleString('ru-RU',{minimumFractionDigits:1,maximumFractionDigits:1})+' / 10';}
 function displayScore(score){
@@ -210,17 +333,16 @@ function catalogueInfo(series,hit){
   const names=strings([series,titles(hit),chosen?titles(chosen):[]]);
   const keys=names.map(normalizeTitle);
   const guide=starterTitles[guideLookup(keys)];
-  if(guide){
-    if(catalogueTask?.guide===guide)return;
-    catalogueTask={token,done:true,guide};
+  if(catalogueTask?.token!==token)catalogueTask={token,terms:new Set(),tried:new Set()};
+  const task=catalogueTask;
+  if(guide&&task.guide!==guide){
+    task.guide=guide;
     setSeriesMeta(guide);showDescription(guide.description);
     const poster=$('guidePosters').content.children[starterTitles.indexOf(guide)].src;
     if($('poster').hidden){$('poster').src=poster;$('poster').hidden=false;}
-    return;
   }
   if(hit.description&&!$('storyFull').textContent)showDescription(hit.description);
-  if(catalogueTask?.token!==token)catalogueTask={token,terms:new Set(),tried:new Set()};
-  const task=catalogueTask;if(task.done)return;
+  if(task.done||(guide&&$('seriesMeta').dataset.releaseStatus))return;
   for(const name of names)task.terms.add(name);
   if(task.running)return;
   task.running=true;
@@ -241,7 +363,7 @@ function catalogueInfo(series,hit){
         const aliases=new Set([...task.terms].map(normalizeTitle));
         const matches=rows.filter(r=>['manga','manhwa','manhua','oel'].includes(r.type)&&r.state!=='merged'&&[r.title,r.native_title,r.romanized_title,...(r.titles||[]).map(x=>x.title)].some(n=>n&&aliases.has(normalizeTitle(n))));
         if(matches.length!==1)continue;
-        const r=matches[0];setSeriesMeta(publication(r.year,r.type));
+        const r=matches[0];setSeriesMeta(publication(r.year,r.type,r.status),2);
         task.done=true;
         if(!$('storyFull').textContent&&r.source?.my_anime_list?.id){
           try{const detail=await recDetail(r.source.my_anime_list.id);
@@ -271,6 +393,8 @@ function prepareTitlePanel(){
   $('titleContent').inert=true;panelTimer=setTimeout(revealTitlePanel,1150);
 }
 function clearOverview(){
+  $('relatedTitles').hidden=true;$('relatedTitles').replaceChildren();
+  releaseStatusPriority=-1;delete $('seriesMeta').dataset.releaseStatus;
   delete $('seriesMeta').dataset.year;delete $('seriesMeta').dataset.format;setSeriesMeta({});setDescriptionExpanded(false);$('storyToggle').hidden=true;catalogueTask=null;$('storyFull').textContent='';$('storyFull').hidden=$('storyTeaser').hidden=true;$('rating').textContent='';$('poster').onload=$('poster').onerror=null;
   bestCoverScore=-1;testedCovers.clear();$('savedContinue').hidden=true;$('rating').hidden=true;overviewKey='';overviewToken++;coverBatch=0;clearTimeout(coverTimer);covers.clear();$('overview').hidden=true;$('poster').hidden=true;
   $('poster').removeAttribute('src');
@@ -281,7 +405,8 @@ async function overview(s,t,series=t.title){
   const firstTitle=overviewKey!==key;
   if(firstTitle){clearOverview();trackView(series,titles(t));}
   overviewKey=key;const token=overviewToken;
-  bindSave($('saveOverview'),{title:series,names:strings([titles(t),chosen?titles(chosen):[]])});$('series').textContent=series;$('overview').hidden=false;
+  bindSave($('saveOverview'),{title:series,names:strings([titles(t),chosen?titles(chosen):[]])});
+  { const story={title:series,names:strings([titles(t),chosen?titles(chosen):[]])};$('similarOverview').onclick=()=>openSimilar(story);if(firstTitle)loadRelated(story,token); }$('series').textContent=series;$('overview').hidden=false;
   const loadCover=async()=>{
     const img=$('poster');
     if(token!==overviewToken||coverBatch||!covers.size||!$('poster').hidden)return;
@@ -302,16 +427,17 @@ async function overview(s,t,series=t.title){
       if(token!==overviewToken)return;
       img.hidden=false;revealReadyPanel();
       const visit=viewed.find(v=>v.key===key||normalizeTitle(v.title)===key);
-      if(visit&&visit.cover!==best.url){visit.cover=best.url;localStorage.setItem('viewedTitles',JSON.stringify(viewed));}
+      if(visit&&visit.cover!==best.url){visit.cover=best.url;store('viewedTitles',JSON.stringify(viewed));}
       const i=savedIndex({title:series,names:titles(t)});
-      if(i>=0&&savedTitles[i].cover!==best.url){savedTitles[i].cover=best.url;localStorage.setItem('savedTitles',JSON.stringify(savedTitles));}
+      if(i>=0&&savedTitles[i].cover!==best.url){savedTitles[i].cover=best.url;store('savedTitles',JSON.stringify(savedTitles));}
     };
     img.onerror=()=>{if(token===overviewToken){bestCoverScore=-1;img.hidden=true;img.removeAttribute('src');loadCover();}};
     bestCoverScore=best.score;img.src=best.url;if(covers.size)loadCover();
   };
   const fill=data=>{
     if(token!==overviewToken||!data)return;
-    setSeriesMeta({...profileFor(t),...data});catalogueInfo(series,{...t,...data});
+    setSeriesMeta(profileFor(t),0);
+    setSeriesMeta(data);catalogueInfo(series,{...t,...data});
     if(!$('poster').hidden)return;
     const candidates=[data.cleanCover,data.cover].filter(Boolean);
     for(const candidate of candidates){
@@ -345,13 +471,18 @@ let generation=0,session=0,screen='home',selected=null,next=0,busy=false,blocked
 try{mark=JSON.parse(localStorage.getItem('bookmark'));}catch(e){}
 let library=[];
 try{library=JSON.parse(localStorage.getItem('readingHistory')||'[]');if(!Array.isArray(library))library=[];}catch(e){}
+const followed=[];
+try{
+  const data=JSON.parse(localStorage.getItem('chapterSubscriptions')||'[]');
+  if(Array.isArray(data))followed.push(...data.filter(t=>t?.s&&t.id&&Array.isArray(t.known)&&Array.isArray(t.unread)));
+}catch{}
 let viewed=[];
 try{const list=JSON.parse(localStorage.getItem('viewedTitles')||'[]');if(Array.isArray(list))viewed=list;}catch{}
 function trackView(title,names){
   const key=normalizeTitle(knownTitle(title)?.title||title);
   let row=viewed.find(v=>v.key===key);
   if(!row){row={key,title,names};viewed.push(row);}
-  row.time=Date.now();localStorage.setItem('viewedTitles',JSON.stringify(viewed));
+  row.time=Date.now();store('viewedTitles',JSON.stringify(viewed));
 }
 function remember(snap){
   const key=normalizeTitle(knownTitle(snap.title)?.title||snap.title);
@@ -361,16 +492,45 @@ function remember(snap){
   if(entry.snap.v==null&&entry.snap.c===snap.c&&entry.snap.s===snap.s)entry.chapters=entry.chapters.map(k=>k==='|'+(snap.n||snap.c)?chapterKey:k);
   if(!entry.chapters.includes(chapterKey))entry.chapters.push(chapterKey);
   entry.snap=snap;entry.time=Date.now();
-  localStorage.setItem('readingHistory',JSON.stringify(library));
+  store('readingHistory',JSON.stringify(library));
+  markFollowedChapter(snap);
 }
 if(!library.length&&mark)remember(mark);
+function mergeMangaLibHistory(rows){
+  const updated=new Map(library.map(entry=>[entry.key,{...entry,chapters:[...entry.chapters]}]));
+  let chapters=0;
+  const touched=new Set();
+  for(const {snap:remote,time} of rows){
+    const key=normalizeTitle(knownTitle(remote.title)?.title||remote.title);
+    let entry=updated.get(key);
+    if(!entry){entry={key,chapters:[],snap:remote,time};updated.set(key,entry);touched.add(key);}
+    const chapterKey=remote.v+'|'+remote.n;
+    if(!entry.chapters.includes(chapterKey)){entry.chapters.push(chapterKey);chapters++;touched.add(key);}
+    if(time>entry.time){entry.snap=remote;entry.time=time;touched.add(key);}
+  }
+  if(touched.size){
+    const next=[...updated.values()];
+    const value=JSON.stringify(next);
+    store('readingHistory',value);
+    if(localStorage.getItem('readingHistory')!==value)throw Error('Не удалось сохранить историю на устройстве');
+    library=next;
+  }
+  return {titles:touched.size,chapters};
+}
 const same=(a,b)=>a?.toLocaleLowerCase('ru').trim()===b?.toLocaleLowerCase('ru').trim();
 function setReadingMode(hide){
   $('reader').classList.toggle('immersive',hide);window.App?.readingMode?.(hide);
 }
 let lastTap=null,down=null;
 const strip=$('strip');
+const chapterReader=new ChapterReader((event,delta)=>{
+  if(event==='page')save();
+  if(event==='chapter')stepChapter(delta);
+  if(event==='chrome')setReadingMode(!$('reader').classList.contains('immersive'));
+  if(event==='settings')changeReaderSettings();
+});
 strip.addEventListener('pointerdown',e=>{
+  if(chapterReader.active)return;
   if(!e.isPrimary||e.target.closest('button,a')){lastTap=down=null;return;}
   down={x:e.clientX,y:e.clientY,t:performance.now()};
 });
@@ -387,6 +547,63 @@ function closeMenu(focus=false){
   $('menuPanel').hidden=true;$('menuToggle').setAttribute('aria-expanded','false');
   if(focus)$('menuToggle').focus();
 }
+const adultSourcesToggle=$('adultSourcesToggle');
+adultSourcesToggle.checked=adultSourcesEnabled();
+let adultSourcesAtSettingsOpen=false,settingsAccountChanged=false;
+adultSourcesToggle.onchange=()=>{
+  store('adultSources',String(adultSourcesToggle.checked));
+  hideHints();currentHints=[];
+};
+$('settingsToggle').onclick=()=>{
+  adultSourcesAtSettingsOpen=adultSourcesToggle.checked;settingsAccountChanged=false;
+  refreshYomihaAccountLabel();refreshLibAccountLabels();show('settings');
+};
+const yomihaAccountLabel=text('small','');
+const libAccountLabels=new Map();
+for(const source of [lib,re,senkuro,hentaiLib,senkognito,mangaDex,yomiha]){
+  if(source===lib||source===hentaiLib){
+    const button=action(source.name,()=>App.manageLibAccount(source.site),'settingsRow'),label=text('small','');
+    libAccountLabels.set(source.site,label);
+    button.append(label);$('siteAccounts').append(button);
+    continue;
+  }
+  if(source===yomiha){
+    const button=action(source.name,()=>App.manageYomihaAccount(),'settingsRow');
+    button.append(yomihaAccountLabel);
+    $('siteAccounts').append(button);
+    continue;
+  }
+  const button=action(source.name,()=>App.openBrowser(source.ref),'settingsRow');
+  button.append(text('small','Войти в браузере ›'));
+  $('siteAccounts').append(button);
+}
+function refreshYomihaAccountLabel(){
+  yomihaAccountLabel.textContent=App.isYomihaSignedIn()?'Вход выполнен ›':'Подключить аккаунт ›';
+}
+function yomihaAccountChanged(){
+  refreshYomihaAccountLabel();
+  settingsAccountChanged=true;
+}
+let mangaLibImporting=false;
+function refreshLibAccountLabels(){
+  for(const [site,label] of libAccountLabels)label.textContent=App.isLibSignedIn(site)?'Вход выполнен ›':'Подключить аккаунт ›';
+  $('importMangaLib').disabled=mangaLibImporting||!App.isLibSignedIn(lib.site);
+}
+function libAccountsChanged(){refreshLibAccountLabels();settingsAccountChanged=true;}
+$('importMangaLib').onclick=async()=>{
+  if(mangaLibImporting||!App.isLibSignedIn(lib.site))return;
+  mangaLibImporting=true;refreshLibAccountLabels();
+  const status=$('importMangaLibStatus');
+  status.textContent='Загружаем историю MangaLib…';
+  try{
+    const rows=await loadMangaLibHistory();
+    const result=mergeMangaLibHistory(rows);
+    status.textContent=result.titles?`Обновлено тайтлов: ${result.titles}. Добавлено отметок о главах: ${result.chapters}.`:
+      rows.length?'В читалке уже есть эти отметки.':'В истории MangaLib нет отметок о главах.';
+    if(screen==='home'&&!$('welcome').hidden)renderHomeReading();
+  }catch(e){status.textContent='Не удалось импортировать прогресс. '+message(e);}
+  finally{mangaLibImporting=false;refreshLibAccountLabels();}
+};
 $('menuToggle').onclick=()=>{
   if(!$('menuPanel').hidden){closeMenu(true);return;}
   $('menuPanel').hidden=false;$('menuToggle').setAttribute('aria-expanded','true');$('historyToggle').focus();
@@ -407,25 +624,42 @@ function show(id){
     clearCategories();$('recQuery').value='';searchRecommendations();
   }
   if(typeof releaseAnchor==='function')releaseAnchor();
-  if(id!=='reader')cancelWarm();
+  if(id!=='reader'){
+    cancelWarm();chapterReader.reset();
+    if(chapterReader.dialog.open)chapterReader.dialog.close();
+  }
   closeMenu();
   lastTap=down=null;
   if(id!=='reader'&&$('reader').classList.contains('immersive'))setReadingMode(false);
-  if(id==='home')$('saveOverview').refresh?.();
-  screen=id;for(const s of ['home','details','reader','history','saved','guide','recommend','top'])$(s).hidden=s!==id;
+  if(id==='home'){
+    $('saveOverview').refresh?.();
+    if(!$('welcome').hidden)renderHomeReading();
+  }
+  screen=id;for(const s of ['home','details','reader','history','saved','trophy','guide','recommend','top','updates','settings','extensions','mihonBrowse'])$(s).hidden=s!==id;
+  if(id==='updates')renderChapterUpdates();
   scrollTo(0,0);
 }
 function back(){
+  if(chapterReader.dialog.open){chapterReader.dialog.close();return;}
   if($('infoDialog').open){$('infoDialog').close();return;}
   if(!$('walkthrough').hidden){advanceTour();return;}
   if(!$('menuPanel').hidden){closeMenu(true);return;}
+  if(screen==='settings'){
+    show('home');
+    if((settingsAccountChanged||adultSourcesAtSettingsOpen!==adultSourcesToggle.checked)&&$('query').value.trim()&&!$('resultsHeading').hidden)$('search').requestSubmit();
+    $('menuToggle').focus({preventScroll:true});
+    return;
+  }
   if(screen==='reader'){save();session++;$('strip').replaceChildren();show('details');updateChapterList();}
   else if(screen==='details'){session++;show(detailsParent);if(detailsParent==='history')resume();}
-  else if(screen==='history'||screen==='saved'||screen==='guide'||screen==='recommend'||screen==='top'){show('home');}
+  else if(screen==='mihonBrowse')show('extensions');
+  else if(['history','saved','trophy','guide','recommend','top','updates','extensions'].includes(screen))show('home');
   else if(screen==='home'&&recommendationScroll!==null)returnToRecommendations();
+  else if(screen==='home'&&$('welcome').hidden)goHome();
   else App.closeApp();
 }
 for(const b of document.querySelectorAll('.back'))b.onclick=back;
+$('openReaderCard').onclick=()=>{if(selected)openTitleCard(selected.t);};
 function readingSource(snap){
     const legacy={'SelfManga':'https://1.selfmanga.live','MintManga':'https://2.mintmanga.one'};
     return sources.find(x=>x.name===snap.s)||(snap.s===poisk.name?poisk:null)||(legacy[snap.s]&&group(snap.s,legacy[snap.s]));
@@ -436,6 +670,138 @@ function readingList(s,t){
   if(preferredList?.key===key)return preferredList.rows;
   return s.chapters(t);
 }
+const chapterRefreshInterval=15*60*1000;
+let chapterRefresh=null;
+const chapterUpdateErrors=new Map();
+function followedTitle(source,id){return followed.find(t=>t.s===source&&t.id===id);}
+function followedChapterKey(row){
+  if(row.n==null||row.n==='')return 'id:'+row.id;
+  return 'chapter:'+String(row.v||'').replace(',','.')+'|'+String(row.n).replace(',','.');
+}
+function followedChapterList(rows){return unique(rows.filter(c=>c.id),followedChapterKey);}
+function persistFollowed(){
+  store('chapterSubscriptions',JSON.stringify(followed));
+  updateChapterCount();
+  syncFollowedExtensions();
+}
+// Titles from Mihon extensions are also checked natively in the background (ChapterUpdateJob).
+function syncFollowedExtensions(){
+  App.syncFollowed?.(JSON.stringify(followed.flatMap(t=>{
+    const source=sources.find(s=>s.name===t.s);
+    return source?.mihonKey?[{source:source.mihonKey,id:t.id,title:t.title}]:[];
+  })));
+}
+function updateChapterCount(){
+  const count=followed.reduce((total,t)=>total+t.unread.length,0);
+  const badge=$('homeUpdatesCount');
+  badge.textContent=count?String(count):'';
+  badge.hidden=!count;
+}
+function markFollowedChapter(snap){
+  const target=followedTitle(snap.s,snap.id);
+  if(!target||!snap.c)return;
+  const key=followedChapterKey({id:snap.c,n:snap.n,v:snap.v});
+  const index=target.unread.findIndex(c=>c.id===snap.c||followedChapterKey(c)===key);
+  const wasKnown=target.known.includes(key);
+  if(index<0&&wasKnown)return;
+  if(index>=0)target.unread.splice(index,1);
+  if(!wasKnown)target.known.push(key);
+  persistFollowed();
+}
+function bindChapterFollow(source,title,rows){
+  const button=$('followDetails');
+  const current=followedTitle(source.name,title.id);
+  button.hidden=!rows.length&&!current;
+  button.textContent=current?'Отслеживается':'Отслеживать главы';
+  button.setAttribute('aria-pressed',String(Boolean(current)));
+  button.onclick=()=>{
+    if(current)removeChapterFollow(current);
+    else{
+      const now=Date.now();
+      followed.unshift({s:source.name,id:title.id,title:titleName(title),web:Boolean(title.webReader||source.siteReader),
+        known:followedChapterList(rows).map(followedChapterKey),unread:[],checkedAt:now});
+      persistFollowed();
+      if(source.mihonKey)App.requestNotifications?.();
+    }
+    bindChapterFollow(source,title,rows);
+  };
+}
+function removeChapterFollow(target){
+  const index=followed.indexOf(target);
+  if(index<0)return;
+  followed.splice(index,1);
+  chapterUpdateErrors.delete(target);
+  persistFollowed();
+  if(screen==='updates')renderChapterUpdates();
+}
+function refreshChapterUpdates(force=false){
+  if(chapterRefresh)return chapterRefresh;
+  const candidates=followed.filter(t=>force||Date.now()-(t.checkedAt||0)>=chapterRefreshInterval);
+  if(!candidates.length)return Promise.resolve();
+  async function checkNext(){
+    while(candidates.length){
+      const target=candidates.shift();
+      if(!followed.includes(target))continue;
+      const source=readingSource(target);
+      try{
+        if(!source)throw Error('Источник недоступен');
+        const rows=followedChapterList(await source.chapters({id:target.id,title:target.title,webReader:target.web}));
+        if(!rows.length)throw Error('Источник не вернул список глав');
+        if(!followed.includes(target))continue;
+        const known=new Set(target.known);
+        const incoming=rows.filter(c=>!known.has(followedChapterKey(c)));
+        target.unread.push(...incoming);
+        for(const row of rows)known.add(followedChapterKey(row));
+        target.known=[...known];
+        chapterUpdateErrors.delete(target);
+      }catch(e){
+        if(followed.includes(target))chapterUpdateErrors.set(target,message(e));
+      }
+      if(followed.includes(target)){
+        target.checkedAt=Date.now();
+        persistFollowed();
+      }
+    }
+  }
+  chapterRefresh=Promise.all([checkNext(),checkNext()]).finally(()=>{
+    chapterRefresh=null;
+    if(screen==='updates')renderChapterUpdates();
+  });
+  if(screen==='updates')renderChapterUpdates();
+  return chapterRefresh;
+}
+function renderChapterUpdates(){
+  $('refreshUpdates').disabled=!followed.length||Boolean(chapterRefresh);
+  const box=$('updatesList');
+  box.replaceChildren();
+  $('updatesStatus').textContent=chapterRefresh?'Проверяем источники…':
+    followed.length?'':'Открой список глав тайтла и нажми «Отслеживать главы».';
+  for(const target of followed){
+    const card=text('section','','updateTitle');
+    const heading=text('div','','updateTitleHeading');
+    const title=text('div','');
+    title.append(text('h2',target.title),text('small',target.s,'updateSource'));
+    const remove=action('Отписаться',()=>removeChapterFollow(target),'homeLink updateLink');
+    remove.setAttribute('aria-label','Перестать отслеживать '+target.title);
+    heading.append(title,remove);
+    card.append(heading);
+    const error=chapterUpdateErrors.get(target);
+    if(error)card.append(text('p','Не удалось проверить главы · '+error,'note'));
+    if(!target.unread.length&&!error)card.append(text('p','Новых глав пока нет.','note'));
+    for(const c of [...target.unread].reverse()){
+      card.append(action((c.v?'Том '+c.v+' · ':'')+c.label,()=>resumeAt({
+        s:target.s,id:target.id,title:target.title,web:target.web,c:c.id,n:c.n,v:c.v,label:c.label,page:0,fraction:0
+      },'updates'),'item updateChapter'));
+    }
+    if(target.unread.length)card.append(action('Отметить все просмотренными',()=>{
+      target.unread=[];persistFollowed();renderChapterUpdates();
+    },'homeLink updateLink'));
+    box.append(card);
+  }
+}
+function openChapterUpdates(){show('updates');refreshChapterUpdates();}
+$('homeUpdates').onclick=$('updatesToggle').onclick=openChapterUpdates;
+$('refreshUpdates').onclick=()=>refreshChapterUpdates(true);
 async function resumeAt(snap,parent){
     const s=readingSource(snap);if(!s)return;
     const t={id:snap.id,title:snap.title,webReader:snap.web===true};const token=++session;
@@ -458,17 +824,18 @@ async function resumeAt(snap,parent){
       return exact>=0?exact:rows.findIndex(c=>snap.n!=null&&String(c.n)===String(snap.n)&&String(c.v||'')===String(snap.v||''));
     };
     if(pages){
-      selected={s,t,rows:[current],seriesKey:snap.seriesKey};renderChapters(s,t,[current]);const owner=selected;owner.pendingTotal=snap.total;
+      selected={s,t,rows:[current],seriesKey:snap.seriesKey,loadingChapterList:true};renderChapters(s,t,[current]);const owner=selected;owner.pendingTotal=snap.total;
       const mounted=start(0,snap,{pages,report});const readerSession=session;
       const [rows]=await Promise.all([list,mounted]);
       if(selected!==owner||!rows?.length)return;
       if(session!==readerSession&&screen!=='details')return;
       const i=findIndex(rows);
       if(i<0){if(screen==='details')details(s,t,rows);return;}
-      owner.rows=rows;delete owner.pendingTotal;renderChapters(s,t,rows);
+      owner.rows=rows;delete owner.pendingTotal;delete owner.loadingChapterList;renderChapters(s,t,rows);
       if(screen==='reader'){
         for(const el of $('strip').querySelectorAll('[data-i]'))el.dataset.i=i;
         next=i+1;setCurrent(i);$('more').hidden=next>=rows.length;
+        if(chapterReader.active)chapterReader.render();
         requestAnimationFrame(checkNext);
       }
       return;
@@ -495,25 +862,57 @@ function resume(){
   }
   if(!books.size)box.append(text('p','Здесь появятся открытые тобой произведения.','note'));
   for(const {t,snap} of [...books.values()].sort((a,b)=>b.time-a.time)){
-    const button=action('',()=>{
-      goHome();chosen=t;$('query').value=t.title;syncClear();$('search').requestSubmit();
-    },'savedRow');
+    const button=action('',()=>searchStory(t),'savedRow');
     const label=text('span',catalogueTitle(t).title);const facts=metaLine({...t,...profileFor(t)});if(facts)label.append(text('small',facts,'publication'));label.append(text('small',snap?snap.s+' · '+snap.label:'Открыта карточка','savedCount'));
     button.append(titleThumbnail(savedTitles[savedIndex(t)]||t,historyThumbObserver),label);box.append(button);
   }
 }
-$('historyToggle').onclick=()=>{resume();show('history');};
+function openHistory(){resume();show('history');}
+$('historyToggle').onclick=$('homeHistory').onclick=openHistory;
+const homeThumbObserver=thumbnailObserver();
+function renderHomeReading(){
+  const area=$('homeRecent');
+  homeThumbObserver.disconnect();
+  const recent=library.filter(row=>row?.snap?.title&&row.snap.c)
+    .sort((a,b)=>(b.time||0)-(a.time||0)).slice(0,4);
+  if(!recent.length){
+    area.replaceChildren(text('p','Здесь появятся главы, которые ты начнёшь читать.','homeReadingEmpty'));
+    return;
+  }
+  const cards=recent.map(({snap,key})=>{
+    const title=viewed.find(row=>row.key===snap.seriesKey||row.key===key)||snap;
+    const resume=action('',()=>readingSource(snap)?resumeAt(snap,'home'):searchStory(title),'homeReadingCard');
+    const label=text('span','','homeReadingText');
+    label.append(text('strong',catalogueTitle(title).title));
+    const position=[snap.label||'Глава '+(snap.n??'?')];
+    if(!snap.web&&Number.isInteger(snap.page))position.push('Страница '+(snap.page+1));
+    label.append(text('span',position.join(' · '),'homeReadingPosition'));
+    resume.append(titleThumbnail(savedTitles[savedIndex(title)]||title,homeThumbObserver),label,text('span','›','homeReadingArrow'));
+    resume.lastElementChild.setAttribute('aria-hidden','true');
+    return resume;
+  });
+  area.replaceChildren(...cards);
+}
+function searchStory(t,fromRecommendations=false){
+  goHome(fromRecommendations);
+  chosen={...t,names:strings([t.names,titles(knownTitle(t.title)||t)])};
+  $('query').value=t.title;syncClear();$('search').requestSubmit();
+}
+function openTitleCard(t){
+  searchStory({title:titleName(t),names:strings([titleName(t),titles(t)])});
+}
 function goHome(fromRecommendations=false){
   recommendationScroll=fromRecommendations===true?scrollY:null;
   $('backToRecommendations').hidden=recommendationScroll===null;
   if(screen==='reader')save();
   revealTitlePanel();$('titlePanel').classList.remove('revealed');
-  $('results').classList.remove('waitingResults');preferredList=null;generation++;session++;selected=null;returnFromSite=null;hideHints();chosen=null;currentHints=[];
+  $('results').classList.remove('waitingResults');preferredList=null;generation++;session++;selected=null;returnFromSite=null;siteTitle=null;hideHints();chosen=null;currentHints=[];
   clearOverview();$('query').value='';syncClear();$('query').blur();$('strip').replaceChildren();$('results').replaceChildren();
   $('support').hidden=false;$('welcome').hidden=false;$('resultsHeading').hidden=true;show('home');
 }
 for(const brand of document.querySelectorAll('button.brand'))brand.onclick=goHome;
 let hintsVersion=0,hintsTimer,chosen=null,currentHints=[];
+const primaryHintSources=[lib,shi,desu];
 function hideHints(){++hintsVersion;clearTimeout(hintsTimer);$('suggestions').hidden=true;}
 function hintCover(t){
   const names=titles(t).map(normalizeTitle);
@@ -551,30 +950,58 @@ function mergeHints(entries){
     if(!item.title||excludedTitle(item.title))continue;
     const names=titles(item), keys=names.map(normalizeTitle);
     const matches=merged.filter(t=>titles(t).some(n=>keys.includes(normalizeTitle(n))));
-    if(!matches.length){merged.push({...item,names});continue;}
+    const sources=new Set([raw.hintSource||'known']),pos=raw.hintPos??0;
+    if(!matches.length){merged.push({...item,names,hintSources:sources,hintPos:pos});continue;}
     const first=matches[0];
     first.year||=item.year;first.format||=item.format;first.names=strings([matches.map(titles),names]);first.hintCover||=item.hintCover||matches.find(x=>x.hintCover)?.hintCover;
+    for(const m of matches){for(const s of m.hintSources||[])sources.add(s);first.hintPos=Math.min(first.hintPos??pos,m.hintPos??pos,pos);}
+    first.hintSources=sources;
     for(const duplicate of matches.slice(1))merged.splice(merged.indexOf(duplicate),1);
   }
   return merged;
+}
+function isOneEditAway(a,b){
+  if(Math.abs(a.length-b.length)>1)return false;
+  let i=0;
+  while(i<Math.min(a.length,b.length)&&a[i]===b[i])i++;
+  if(a.length>b.length)return a.slice(i+1)===b.slice(i);
+  if(b.length>a.length)return a.slice(i)===b.slice(i+1);
+  return i<a.length&&a.slice(i+1)===b.slice(i+1);
 }
 function displayHints(items,q,version){
   if(version!==hintsVersion)return;
   const box=$('suggestions');
   const term=normalizeTitle(q);
-  const choices=mergeHints(items).filter(t=>titles(t).some(n=>normalizeTitle(n).includes(term)));
+  // Каталоги отвечают в разном порядке: ранжируем всё собранное, иначе первый ответ занимает все 8 мест
+  const rank=t=>Math.min(...titles(t).map(normalizeTitle).map(n=>{
+    if(n===term)return 0;
+    if(n.startsWith(term))return /[\p{L}\p{N}]/u.test(n[term.length])?2:1;
+    if(n.includes(term))return (' '+n).includes(' '+term)?3:4;
+    if(term.length>=6&&isOneEditAway(n,term))return 5;
+    return Infinity;
+  }));
+  // Точное совпадение — первым; дальше доверяем каталогам: тайтл, найденный в нескольких каталогах и стоящий
+  // у них выше, важнее короткого додзинси с похожим именем (иначе «клин» не находит «Клинок, рассекающий демонов»)
+  const choices=mergeHints(items).map((t,i)=>{
+    const confirmed=primaryHintSources.every(s=>t.hintSources.has(s.name));
+    return {t,i,r:rank(t),votes:t.hintSources.size+Number(confirmed),confirmed,p:t.hintPos};
+  })
+    .filter(x=>Number.isFinite(x.r))
+    .sort((a,b)=>(a.r===5)-(b.r===5)||(a.r>0)-(b.r>0)||b.votes-a.votes||b.confirmed-a.confirmed||a.p-b.p||a.r-b.r||a.i-b.i).map(x=>x.t);
   currentHints=choices;
-  for(const t of choices){
+  const kept=[];
+  for(const t of choices.slice(0,8)){
     const keys=new Set(titles(t).map(normalizeTitle));
-    const existing=[...box.children].find(b=>titles(b.hint).some(n=>keys.has(normalizeTitle(n))));
-    if(existing){existing.hint=t;updateHintCover(existing.firstElementChild,t);const caption=existing.lastElementChild;if(metaLine(t)&&!caption.querySelector('.publication'))caption.append(text('small',metaLine(t),'publication'));continue;}
-    if(box.childElementCount>=8)continue;
-    const names=titles(t),label=names.find(n=>normalizeTitle(n).startsWith(term))||t.title;
+    const existing=[...box.children].find(b=>b.hint&&titles(b.hint).some(n=>keys.has(normalizeTitle(n))));
+    if(existing){existing.hint=t;updateHintCover(existing.firstElementChild,t);const caption=existing.lastElementChild;if(metaLine(t)&&!caption.querySelector('.publication'))caption.append(text('small',metaLine(t),'publication'));kept.push(existing);continue;}
+    const names=titles(t),label=names.find(n=>normalizeTitle(n)===term)||names.find(n=>normalizeTitle(n).startsWith(term))||t.title;
     const b=action(label,()=>{recommendationScroll=null;$('backToRecommendations').hidden=true;chosen=b.hint;$('query').value=label;syncClear();$('search').requestSubmit();});b.hint=t;
     const others=names.filter(n=>normalizeTitle(n)!==normalizeTitle(label));
     const alt=others.find(n=>/[а-яё]/i.test(n))||others[0];
-    addHintLabel(b,t,label,alt);box.append(b);
+    addHintLabel(b,t,label,alt);kept.push(b);
   }
+  for(const b of [...box.children])if(b.hint&&!kept.includes(b))b.remove();
+  box.prepend(...kept);
   box.hidden=!box.childElementCount;
 }
 $('query').addEventListener('input',()=>{
@@ -582,35 +1009,65 @@ $('query').addEventListener('input',()=>{
   if(!q)return;
   const version=hintsVersion,items=[...knownSeries];
   displayHints(items,q,version);
-  hintsTimer=setTimeout(async()=>{
-    await Promise.all([lib,sources[2],desu,shi].map(async source=>{
-      try{
-        const rows=await lookup(source,q);
-        if(version!==hintsVersion)return;
-        items.push(...rows.map(t=>({...t,hintCover:hintImageUrl(t.cleanCover||t.cover,source.ref)})));
-        displayHints(items,q,version);
-      }catch{}
-    }));
+  // Поиск по введённому доступен, пока каталоги отвечают.
+  const syncLiteral=()=>{
     if(version!==hintsVersion)return;
-    if(currentHints.some(t=>titles(t).some(n=>normalizeTitle(n)===normalizeTitle(q))))return;
-    const fallback=action('Искать «'+q+'» по введённому названию',()=>{
+    const box=$('suggestions'),old=box.querySelector('.literalSearch');
+    if(currentHints.some(t=>titles(t).some(n=>normalizeTitle(n)===normalizeTitle(q)))){old?.remove();box.hidden=!box.childElementCount;return;}
+    if(old){box.append(old);return;}
+    box.append(action('Искать «'+q+'» по введённому названию',()=>{
       recommendationScroll=null;$('backToRecommendations').hidden=true;chosen={title:q,names:[]};$('search').requestSubmit();
-    },'literalSearch');
-    $('suggestions').append(fallback);$('suggestions').hidden=false;
+    },'literalSearch'));
+    box.hidden=false;
+  };
+  syncLiteral();
+  hintsTimer=setTimeout(()=>{
+    const active=enabledSources();
+    const hints=[...primaryHintSources,senkuro,astraManga,...active.filter(s=>s.mature||s.mihonKey)];
+    for(const source of new Set(hints.filter(s=>active.includes(s))))lookup(source,q).then(rows=>{
+      if(version!==hintsVersion)return;
+      items.push(...rows.map((t,i)=>({...t,hintSource:source.name,hintPos:i,hintCover:hintImageUrl(t.cleanCover||t.cover,source.ref)})));
+      displayHints(items,q,version);syncLiteral();
+    },()=>{});
   },350);
 });
 document.addEventListener('pointerdown',e=>{if(!e.target.closest('#search,#suggestions'))hideHints();});
 $('query').addEventListener('focus',()=>{if($('suggestions').hidden&&$('query').value.trim())$('query').dispatchEvent(new Event('input'));});
 $('query').addEventListener('keydown',e=>{if(e.key==='Escape')hideHints();});
 $('search').onsubmit=async ev=>{
-  ev.preventDefault();if(!chosen)return;const input=$('query').value.trim();if(!input)return;chosen=catalogueTitle(chosen);const q=input.includes(' / ')?chosen.title:input;$('query').value=q;
+  ev.preventDefault();const input=$('query').value.trim();if(!input)return;
+  // Enter без выбора подсказки: лучшая подсказка («клин» → «Клинок, рассекающий демонов»); поиск по введённому — только если подсказок нет
+  let picked=false;
+  if(!chosen){
+    picked=Boolean(currentHints[0]);
+    chosen=currentHints[0]||{title:input,names:[]};recommendationScroll=null;$('backToRecommendations').hidden=true;
+  }
+  chosen=catalogueTitle(chosen);
+  const known=knownTitle(chosen.title);
+  if(known)chosen={...chosen,...known,names:strings([titles(known),titles(chosen)])};
+  const q=picked||known||input.includes(' / ')?chosen.title:input;$('query').value=q;
   hideHints();clearOverview();prepareTitlePanel();$('query').blur();const token=++generation;
-  const entry=chosen||currentHints.find(t=>titles(t).some(n=>normalizeTitle(n)===normalizeTitle(q)))||knownTitle(q), terms=entry?strings([q,titles(entry)]):[q];
+  if(!mihonSourcesReady){await Promise.race([mihonReady,pause(350)]);if(token!==generation)return;}
+  const activeSources=enabledSources();
+  if(!activeSources.length){
+    $('support').hidden=$('welcome').hidden=true;$('resultsHeading').hidden=false;
+    $('count').classList.remove('searching');$('count').textContent='Выбери источники для поиска';
+    $('results').classList.remove('waitingResults');
+    $('results').replaceChildren(action('Источники и расширения',openMihon));
+    revealTitlePanel();return;
+  }
+  const activeSourceByName=new Map(activeSources.map(s=>[s.name,s]));
+  const entry=chosen;
+  const catalogHit=typeof entry.id==='string'&&entry.id.startsWith(shi.ref+'/manga/')?entry:null;
+  const hintedSource=activeSourceByName.get(entry.hintSource);
+  const preferredExtension=hintedSource?.mihonKey&&entry.id?hintedSource:null;
+  const ambiguous=new Set((known?.ambiguousNames||[]).map(normalizeTitle));
+  const terms=strings([q,titles(entry)]).filter(term=>!ambiguous.has(normalizeTitle(term)));
   const last=latestReading(entry||{title:q});
   preferredList=null;
   if(last&&chosen){
     const source=readingSource(last);
-    if(source){
+    if(activeSources.includes(source)){
       const target={id:last.id,title:last.title};
       const preferred={key:source.name+'|'+last.id,rows:source.chapters(target)};
       preferredList=preferred;
@@ -618,7 +1075,7 @@ $('search').onsubmit=async ev=>{
     }
   }
   if(entry)overview({ref:lib.ref},entry,entry.title);
-  if(last&&readingSource(last)){
+  if(last&&activeSources.includes(readingSource(last))){
     if(entry||last){
       overview({ref:lib.ref},entry||{title:q},entry?.title||q);
       const button=$('savedContinue');button.hidden=false;
@@ -641,11 +1098,11 @@ $('search').onsubmit=async ev=>{
       if(matches.length!==1)return;
       for(const name of titles(matches[0])){
         const key=normalizeTitle(name);
-        if(!keys.includes(key)){keys.push(key);terms.push(name);}
+        if(!ambiguous.has(key)&&!keys.includes(key)){keys.push(key);terms.push(name);}
       }
     }catch{}
   };
-  const aliasLookup=Promise.all([expandAliases(lib),expandAliases(shi)]);
+  const aliasLookup=Promise.all([lib,shi].filter(source=>activeSources.includes(source)).map(expandAliases));
   let done=0,found=0,failed=0;
   const results=$('results');
   $('support').hidden=true;$('welcome').hidden=true;$('resultsHeading').hidden=false;
@@ -654,15 +1111,29 @@ $('search').onsubmit=async ev=>{
   try{pins=new Set(JSON.parse(localStorage.getItem('sourcePins')||'[]'));}catch{}
   let cache=[];
   try{const stored=JSON.parse(localStorage.getItem('titleResultsScaleV1')||'[]');if(Array.isArray(stored))cache=stored;}catch{}
-  const snapshot=cache.find(item=>item.names.some(n=>keys.includes(n)));
+  // Снимок берём, только если сохранённые в нём тайтлы и есть искомый: раньше чужое имя прилипало к записи
+  // (запрос «ван пис» оказался в записи «Хоримии») и поиск показывал результаты другого произведения
+  const queryKey=normalizeTitle(q),ownNames=new Set([queryKey,...titles(entry||{title:q}).map(normalizeTitle)]);
+  const sameRecord=r=>titles(r.best||{}).some(n=>ownNames.has(normalizeTitle(n)));
+  const activeMatches=item=>Object.entries(item.matches||{}).filter(([name,r])=>{
+    const source=activeSourceByName.get(name);
+    return source&&sameRecord(r)&&(!source.ratings||source.ratings.includes(r.best?.contentRating))&&
+      (source!==re||adultSourcesEnabled()||r.best?.contentRating==='other');
+  });
+  const cachedItem=cache.find(item=>item.names.some(n=>keys.includes(n))&&activeMatches(item).length);
+  // из снимка — только записи каталогов про это же произведение, имена — только основные названия
+  const sameMatches=cachedItem&&Object.fromEntries(activeMatches(cachedItem));
+  const snapshot=cachedItem&&{...cachedItem,matches:sameMatches,names:[...new Set([...ownNames,...Object.values(sameMatches).map(r=>normalizeTitle(r.best?.title))].filter(Boolean))]};
   if(snapshot)for(const term of snapshot.names){if(!keys.includes(term)){keys.push(term);terms.push(term);}}
   const refreshed=new Map();
   const preferredRows=new Map();
   function storeMatches(){
-    if(!refreshed.size){if(snapshot&&!failed){try{localStorage.setItem('titleResultsScaleV1',JSON.stringify(cache.filter(x=>x!==snapshot)));}catch{}}return;}
-    const names=[...new Set([...keys,...Array.from(refreshed.values()).flatMap(record=>titles(record.best).map(normalizeTitle)),...(snapshot?.names||[])])];
+    if(!refreshed.size){if(snapshot&&!failed){try{localStorage.setItem('titleResultsScaleV1',JSON.stringify(cache.filter(x=>x!==cachedItem)));}catch{}}return;}
+    // Введённый текст пишем в имена, только если он и есть название выбранного тайтла
+    const entryNames=new Set(titles(entry||{title:q}).map(normalizeTitle));
+    const names=[...new Set([...keys.filter(k=>k!==queryKey||entryNames.has(k)),...Array.from(refreshed.values()).map(record=>normalizeTitle(record.best?.title)).filter(Boolean),...(snapshot?.names||[])])];
     const item={names,at:Date.now(),matches:Object.fromEntries(refreshed)};
-    const entries=[item,...cache.filter(x=>x!==snapshot)].slice(0,32);
+    const entries=[item,...cache.filter(x=>x!==cachedItem)].slice(0,32);
     try{localStorage.setItem('titleResultsScaleV1',JSON.stringify(entries));}catch{}
   }
   const pendingCards=new Set();
@@ -689,13 +1160,13 @@ $('search').onsubmit=async ev=>{
     const reduced=matchMedia('(prefers-reduced-motion: reduce)').matches;
     const positions=new Map(cards.filter(el=>el.isConnected).map(el=>[el,el.getBoundingClientRect().top]));
     let delay=0;
-    if(cards.length||done===sources.length)results.classList.remove('waitingResults');
+    if(cards.length||done===activeSources.length)results.classList.remove('waitingResults');
     cards.forEach((el,i)=>{
       if(results.children[i]!==el)results.insertBefore(el,results.children[i]||null);
     });
 
     const firstReveal=$('titlePanel').classList.contains('preparing');
-    if(!cards.length&&done===sources.length)revealTitlePanel();else revealReadyPanel();
+    if(!cards.length&&done===activeSources.length)revealTitlePanel();else revealReadyPanel();
     if(!reduced&&!firstReveal)for(const el of cards){
       if(!positions.has(el)){
         el.animate([{opacity:0,transform:'translateY(8px)'},{opacity:1,transform:'none'}],{duration:260,delay,fill:'backwards',easing:'ease-out'});delay=Math.min(delay+24,96);
@@ -709,7 +1180,7 @@ $('search').onsubmit=async ev=>{
   $('count').textContent='Ищу главы…';$('results').replaceChildren();
   if(snapshot){
     for(const [name,record] of Object.entries(snapshot.matches).sort(([a,x],[b,y])=>Number(pins.has(b))-Number(pins.has(a))||y.rank-x.rank||y.size-x.size)){
-      const source=sources.find(s=>s.name===name);if(!source||!record.hits?.length||(usesGroupReader(name)&&record.rank===2))continue;
+      const source=activeSourceByName.get(name);if(!source||!record.hits?.length||(usesGroupReader(name)&&record.rank===2))continue;
       const match=record.best||record.hits[0];
       const card=text('section','','card');card.dataset.cached=card.dataset.source=name;
       card.dataset.tier=record.rank;card.dataset.size=record.size;
@@ -736,7 +1207,8 @@ $('search').onsubmit=async ev=>{
     const seen=new Set(),groups=new Map();let shown=false;
     const hits=[];let lookupFailed=false,lookupError;
     const saved=snapshot?.matches[s.name];
-    const storedHits=saved?.hits||((chosen&&last?.s===s.name)?[{id:last.id,title:last.title,names:terms}]:[]);
+    const storedHits=s===preferredExtension||(s===shi&&catalogHit)?[entry]:
+      saved?.hits||((chosen&&last?.s===s.name)?[{id:last.id,title:last.title,names:terms}]:[]);
     if(!previous&&storedHits.length){
       for(const stored of storedHits){
         const hit={...stored};
@@ -768,17 +1240,27 @@ $('search').onsubmit=async ev=>{
     for(const t of hits){
       if(token!==generation)return;
       if(!t.id||!t.title||excludedTitle(t.title)||seen.has(t.id)||(entry&&!exact(t)))continue;
+      // Каталоги путают алиасы (у One Piece в Manga-Shi есть «Horimiya: A Piece of Memories»): совпадение только
+      // по алиасу не берём, если в той же выдаче есть совпадение по самому названию — иначе побеждает тайтл с большим числом глав
+      const primary=new Set([queryKey,normalizeTitle(entry?.title||q)]);
+      const byName=h=>titles(h).some(n=>primary.has(normalizeTitle(n)));
+      if(entry&&!byName(t)&&hits.some(h=>h!==t&&byName(h)))continue;
       seen.add(t.id);
       let rows,notice,gate,partial,rank=0;
       try{rows=preferredRows.get(t)||await s.chapters(t);}catch(e){if(e.excluded)continue;notice=message(e);gate=e.access;rank=0;failed++;}
       if(token!==generation)return;
       if(entry||exact(t))overview(s,t,entry?.title||t.title);
+      if(entry&&exact(t))t.shownTitle=entry.title; // каталог может звать тайтл иначе («Система всемогущего дизайнера»)
       const key=normalizeTitle(entry&&exact(t)?entry.title:t.title);
       let group=groups.get(key);
       if(!group){
         if(groups.size>=6)continue;
         group={versions:[],rank:-1,size:0};
-        group.button=action(t.title,()=>{const v=group.best;if(!overviewKey)overview(s,v.t);openTitle(s,v.t,v.rows,group.versions);});
+        group.button=action(t.title,()=>{
+          const v=group.best;
+          if(v.siteAccess){openAccessSite(s,v.t,v.siteAccess.chapter,v.siteAccess.gate,()=>$('search').requestSubmit());return;}
+          if(!overviewKey)overview(s,v.t);openTitle(s,v.t,v.rows,group.versions);
+        });
         group.heading=text('p',t.title,'matchTitle');
         group.count=text('strong','','chapterCount');
         group.access=text('p','','note');
@@ -787,18 +1269,30 @@ $('search').onsubmit=async ev=>{
         layout.append(group.heading,group.count,group.access,group.button);card.append(layout);groups.set(key,group);
       }
       const version={t,rows};
+      let sample;
       group.versions.push(version);
       if(!group.best)group.best=version;
       if(!shown){shown=true;found++;}
       let status=notice||'Главы в каталоге отсутствуют';
       if(rows?.length){
         t.webReader=false;
-        const sample=(last?.s===s.name&&last.id===t.id&&rows.find(c=>c.id===last.c))||rows.find(c=>Number(c.n)>0)||rows[0];
+        if(group.rank<0){
+          group.best=version;
+          group.heading.textContent=t.title;
+          group.count.textContent='Глав в списке: '+rows.length;
+          group.access.textContent='Проверяем страницы…';
+          group.access.hidden=false;group.access.classList.remove('error');
+          group.button.textContent='Список глав';
+          group.button.dataset.access='1';
+          group.button.hidden=false;
+          const top=[...groups.values()].sort((a,b)=>b.rank-a.rank||b.size-a.size)[0];
+          place(card,Math.max(1,top.rank),Math.max(rows.length,top.size));
+        }
+        sample=(last?.s===s.name&&last.id===t.id&&rows.find(c=>c.id===last.c))||rows.find(c=>Number(c.n)>0)||rows[0];
         const count='В списке: '+rows.length+' · '+rows[rows.length-1].label;
         try{
           if(s.siteReader){
-            const reader=await html(sample.id,s.ref);
-            checkAccess(reader.body,reader.url);
+            const reader=await checkedSitePage(chapterSiteUrl(s,t,sample),s.ref);
             if(!reader.doc.title.includes('Глава'))throw Error('Страница главы недоступна');
             rank=2;status=count+' · Читать на сайте';
           }else{
@@ -815,10 +1309,17 @@ $('search').onsubmit=async ev=>{
           }
         }catch(e){
           gate=e.access;
+          if(s===hentaiLib&&/HTTP 404\b/.test(e.message))version.siteAccess={chapter:sample};
           if(!gate&&(e.siteReader||(usesGroupReader(s.name)&&/HTTP 300\b/.test(e.message)))){
-            t.webReader=true;rank=2;
-            const reason=e.siteReader?'список картинок не распознан':message(e);
-            status=count+' · Читать на сайте · '+sample.label+': '+reason;
+            try{
+              await checkedSitePage(chapterSiteUrl(s,t,sample),s.ref);
+              if(token!==generation)return;
+              t.webReader=true;rank=2;
+              status=count+' · Читать на сайте · '+sample.label;
+            }catch(error){
+              if(token!==generation)return;
+              gate=error.access;status=count+' · '+sample.label+' · '+message(error);
+            }
           }
           else if(usesGroupReader(s.name)&&['age','ageLogin','login'].includes(gate)){
             t.webReader=true;
@@ -827,6 +1328,7 @@ $('search').onsubmit=async ev=>{
         }
       }
       delete t.webLanding;
+      if(s.siteOnRestrictedChapter&&rank===0&&['age','ageLogin','login'].includes(gate))version.siteAccess={chapter:sample,gate};
       version.status=status;
       if(token===generation&&exact(t)&&rank>=2&&validVote(t.rating)){
         preferredRating=preferRating(preferredRating,{rank,count:rows.length,score:t.rating,scale:t.ratingScale??10,source:s.name});
@@ -844,7 +1346,11 @@ $('search').onsubmit=async ev=>{
         group.button.dataset.access=rank;group.button.classList.toggle('webAction',rank===2);
         group.access.hidden=rank!==0&&!partial;group.access.textContent=partial||(rank===0?(accessLabels[gate]||'Не удалось открыть главу'):'');
         group.access.classList.toggle('error',rank===0);
-        if(rank===0){group.access.textContent=accessLabels[gate]||notice||(rows?.length?status.split(' · ').slice(2).join(' · '):'Главы не найдены');group.button.hidden=true;}
+        if(rank===0){
+          group.access.textContent=accessLabels[gate]||notice||(rows?.length?status.split(' · ').slice(2).join(' · '):'Главы не найдены');
+          group.button.hidden=!version.siteAccess&&!rows?.length;
+          if(version.siteAccess)group.button.textContent=s.externalBrowser?'Читать в браузере':'Открыть на сайте';
+        }
         else group.button.hidden=false;
         if(token===generation){const top=[...groups.values()].sort((a,b)=>b.rank-a.rank||b.score-a.score)[0];place(card,top.rank,top.score);}
       }
@@ -857,24 +1363,24 @@ $('search').onsubmit=async ev=>{
       }
       const best=[...groups.values()].sort((a,b)=>b.rank-a.rank||b.size-a.size)[0];
       if(best&&exact(best.best.t)){
-        const compact=t=>({title:t.title,id:t.id,names:titles(t).slice(0,12),cover:t.cover,cleanCover:t.cleanCover,rating:t.rating,ratingScale:t.ratingScale,webReader:t.webReader,webLanding:t.webLanding});
+        const compact=t=>({title:t.title,id:t.id,names:titles(t).slice(0,12),cover:t.cover,cleanCover:t.cleanCover,rating:t.rating,ratingScale:t.ratingScale,releaseStatus:t.releaseStatus,contentRating:t.contentRating,webReader:t.webReader,webLanding:t.webLanding});
         refreshed.set(s.name,{at:Date.now(),hits:[...groups.values()].flatMap(g=>g.versions).map(v=>v.t).filter(exact).slice(0,8).map(compact),best:compact(best.best.t),rank:best.rank,size:best.size});
       }else if(lookupFailed&&saved)refreshed.set(s.name,saved);
       else if(!shown&&!lookupFailed)for(const el of results.children){if(el.dataset.cached===s.name){el.remove();break;}}
-      if(!previous)done++;$('count').textContent=done<sources.length?'Ищу главы…':done+' из '+sources.length;
-      if(done===sources.length){clearTimeout(batchTimer);flushCards();$('count').classList.remove('searching');}
+      if(!previous)done++;$('count').textContent=done<activeSources.length?'Ищу главы…':done+' из '+activeSources.length;
+      if(done===activeSources.length){clearTimeout(batchTimer);flushCards();$('count').classList.remove('searching');}
     }
   }
-  const priority=last&&readingSource(last);
+  const priority=preferredExtension||(catalogHit?shi:last&&readingSource(last));
   const run=async s=>{
     if(priority&&s!==priority)await pause(260);
     if(token===generation)await checkSource(s,null);
   };
-  await Promise.all(sources.map(run));
+  await Promise.all(activeSources.map(run));
   if(token===generation){
     storeMatches();const meta=$('seriesMeta').dataset;
     if(validVote(initialScore)&&initialScale===10&&preferredRating?.scale!==10)preferredRating=null;
-    saveProfile(entry||{title:q},{...publication(meta.year,meta.format),verified:!!preferredRating||!!prior.verified,scale:preferredRating?.scale??initialScale,score:preferredRating?.score??initialScore});
+    saveProfile(entry||{title:q},{...publication(meta.year,meta.format,meta.releaseStatus),verified:!!preferredRating||!!prior.verified,scale:preferredRating?.scale??initialScale,score:preferredRating?.score??initialScore});
     displayScore(preferredRating?.score??initialScore);
   }
   if(token===generation&&!found)$('results').prepend(text('p',failed?'Не нашли доступных глав. Часть каталогов не ответила.':'Для этого запроса главы не найдены.'));
@@ -882,30 +1388,43 @@ $('search').onsubmit=async ev=>{
 function message(e){
   const m=String(e.message||e);
   if(e.access||e.sourceUnavailable)return m;
+  if(/\bNoSuchBucket\b/.test(m))return 'Хранилище изображений сайта недоступно';
   if(/HTTP 404/.test(m))return 'Страница отсутствует (404). Сайт не указал причину';
   if(/HTTP 403/.test(m))return 'Сайт запретил доступ (403). Причина не указана';
   if(/страниц[ыа].*не найден|нет доступных страниц/i.test(m))return 'Не удалось получить страницы. Сайт не указал причину';
   return m.match(/HTTP \d+/)?.[0]||(/не вернул изображение/.test(m)?'Сайт не вернул изображение':/JSON|Unexpected|parse/i.test(m)?'ответ сайта изменился':/UnknownHost|Timeout|IOException|SSL/i.test(m)?'ошибка сети':m);
 }
-async function openTitle(s,t,rows,versions=[]){
-  detailsParent='home';
-  const token=++session;selected=null;show('details');$('name').textContent=t.title;$('source').textContent=s.name;
+// The search overview names the series only for titles opened from those search results; a title
+// opened from an extension catalogue or elsewhere while old results linger must not inherit it.
+function searchSeriesKey(){return detailsParent==='home'?overviewKey:'';}
+async function openTitle(s,t,rows,versions=[],parent='home'){
+  detailsParent=parent;
+  const token=++session;selected=null;show('details');$('name').textContent=titleName(t);$('source').textContent=s.name;
+  displayReleaseStatus($('detailsStatus'),t.releaseStatus||profileFor(t).releaseStatus);
+  $('followDetails').hidden=true;
   $('chapters').replaceChildren(text('p','Получаем главы…'));
   try{rows=rows||await s.chapters(t);if(token===session)details(s,t,rows);}
-  catch(e){if(token===session)$('chapters').replaceChildren(text('p',message(e),'error'),action('Повторить',()=>openTitle(s,t,null,versions)));}
+  catch(e){if(token===session)$('chapters').replaceChildren(text('p',message(e),'error'),action('Повторить',()=>openTitle(s,t,null,versions,parent)));}
   if(token===session&&versions.length>1){
     const select=document.createElement('select');select.setAttribute('aria-label','Версия произведения');
     versions.forEach((v,i)=>select.add(new Option('Версия '+(i+1)+' · '+(v.status||v.t.title),String(i),false,v.t.id===t.id)));
-    select.onchange=()=>{const v=versions[select.selectedIndex];openTitle(s,v.t,v.rows,versions);};
+    select.onchange=()=>{const v=versions[select.selectedIndex];openTitle(s,v.t,v.rows,versions,parent);};
     $('chapters').prepend(select);
   }
 }
 function details(s,t,rows){
   selected={s,t,rows};show('details');renderChapters(s,t,rows);
 }
+// Название, по которому тайтл нашли и выбрали; своё название каталога показываем рядом с источником
+function titleName(t){return t.shownTitle||knownTitle(t.title)?.title||t.title;}
 function renderChapters(s,t,rows){
-  $('name').textContent=t.title;
-  $('source').textContent=s.name+' · Глав в списке: '+rows.length;$('chapters').replaceChildren();
+  $('name').textContent=titleName(t);
+  displayReleaseStatus($('detailsStatus'),t.releaseStatus||profileFor(t).releaseStatus);
+  bindSave($('saveDetails'),{title:titleName(t),names:strings([titleName(t),titles(t)])});
+  bindChapterFollow(s,t,selected?.loadingChapterList?[]:rows);
+  // из «Продолжить» и истории карточки тайтла (описание, источники, похожее, связанные) раньше было не достать
+  $('openCard').onclick=()=>openTitleCard(t);
+  $('source').textContent=s.name+(normalizeTitle(titleName(t))!==normalizeTitle(t.title)?' · «'+t.title+'»':'')+' · Глав в списке: '+rows.length;$('chapters').replaceChildren();
   if(!rows.length)$('chapters').append(text('p','Главы не найдены','note'));
   for(const [i,c] of rows.entries()){const b=action((c.v?'Том '+c.v+' · ':'')+c.label,()=>start(i));b.dataset.chapterIndex=i;$('chapters').append(b);}
   updateChapterList();
@@ -918,8 +1437,24 @@ function updateChapterList(){
 }
 function setCurrent(i){
   currentIndex=i;$('currentChapter').textContent=selected.rows[i].label;
+  $('readerChapterLabel').textContent=selected.rows[i].label;
   $('previousChapter').disabled=i===0;$('nextChapter').disabled=i===selected.rows.length-1;
+  updateFinishTitle();
 }
+function updateFinishTitle(){
+  const button=$('finishTitle');
+  const last=chapterReader.pages.at(-1);
+  const canFinish=screen==='reader'&&chapterReader.active&&!selected?.loadingChapterList&&
+    currentIndex===selected?.rows.length-1&&last?.classList.contains('loaded')&&last.hasAttribute('data-visible');
+  button.hidden=!canFinish;$('nextChapter').hidden=Boolean(canFinish);
+  if(canFinish)button.textContent=savedTitles[savedIndex(selected.t)]?.shelf===completedShelf?'На полку':'Отметить прочитанным';
+}
+$('finishTitle').onclick=()=>{
+  save();
+  if(savedTitles[savedIndex(selected.t)]?.shelf===completedShelf){openTrophy();return;}
+  putOnShelf(selected.t,completedShelf);
+  updateFinishTitle();
+};
 function readerTop(){return Math.max(0,$('reader').querySelector('nav').getBoundingClientRect().bottom)+2;}
 var releaseAnchor;
 function restoreAnchor(box,fraction,token){
@@ -937,7 +1472,7 @@ function restoreAnchor(box,fraction,token){
   observer.observe($('strip'));observer.observe(box);align();
 }
 function followScroll(){
-  if(screen!=='reader')return;
+  if(screen!=='reader'||chapterReader.active)return;
   const y=readerTop();
   const n=document.elementFromPoint(innerWidth/2,y)?.closest('[data-i]');
   if(n)setCurrent(Number(n.dataset.i));
@@ -948,41 +1483,107 @@ function stepChapter(delta){
 }
 $('previousChapter').onclick=()=>stepChapter(-1);$('nextChapter').onclick=()=>stepChapter(1);
 addEventListener('scroll',followScroll,{passive:true});
+function changeReaderSettings(){
+  const wasBook=chapterReader.active;
+  save();
+  const box=wasBook?chapterReader.current:scrollPage();
+  const fraction=!wasBook&&box?.offsetHeight?Math.max(0,(readerTop()-box.getBoundingClientRect().top)/box.offsetHeight):0;
+  releaseAnchor?.();
+  chapterReader.stopTurn();
+  chapterReader.storeSettings();
+  if(chapterReader.active){
+    const chapter=box?.dataset.i??String(currentIndex);
+    const pages=[...strip.querySelectorAll('.page')].filter(page=>page.dataset.i===chapter);
+    if(pages.length)setCurrent(Number(chapter));
+    chapterReader.useChapter(pages,box?pages.indexOf(box):0);
+    scrollTo(0,0);
+  }else{
+    chapterReader.render();
+    strip.querySelectorAll('.page').forEach(page=>page.loadPage());
+    if(box)restoreAnchor(box,fraction,session);
+    requestAnimationFrame(checkNext);
+  }
+  save();
+}
+let autoShapeChecked=false;
 function start(i,snap=null,opening=null){
   if(selected.s.siteReader||(selected.t.webReader&&!selected.tryInternal)){
-    const {s,t,rows}=selected,c=rows[i];mark={s:s.name,id:t.id,title:t.title,c:c.id,n:c.n,v:c.v,label:c.label,page:0,fraction:0,seriesKey:snap?.seriesKey||overviewKey,total:rows.length,web:true};
-    remember(mark);localStorage.setItem('bookmark',JSON.stringify(mark));App.openSite(workingUrl(c.id));return;
+    const {s,t,rows}=selected,c=rows[i];
+    return openChapterSite(s,t,c,()=>{
+      mark={s:s.name,id:t.id,title:t.title,c:c.id,n:c.n,v:c.v,label:c.label,page:0,fraction:0,seriesKey:snap?.seriesKey||searchSeriesKey(),total:rows.length,web:true};
+      remember(mark);store('bookmark',JSON.stringify(mark));
+    });
   }
-  cancelWarm();session++;next=i;busy=false;blocked=false;show('reader');$('strip').replaceChildren();
+  // Авторежим: манхва и маньхуа — лента, остальное — книга; форма страниц уточнит в appendChapter
+  const format=publication(null,selected.t.format||profileFor(selected.t).format||knownTitle(selected.t.title)?.format).format;
+  chapterReader.setAuto(format==='манхва'||format==='маньхуа'?'scroll':'book');chapterReader.readSettings();autoShapeChecked=false;
+  cancelWarm();session++;next=i;busy=false;blocked=false;show('reader');$('strip').replaceChildren();chapterReader.reset();
   setCurrent(i);
-  $('reading').textContent=selected.t.title;$('more').hidden=false;return appendChapter(snap,opening);
+  $('reading').textContent=titleName(selected.t);$('more').hidden=false;return appendChapter(snap,opening);
 }
-let returnFromSite=null;
+let returnFromSite=null,siteTitle=null;
 function siteClosed(){
   const retry=returnFromSite;
-  returnFromSite=null;
+  returnFromSite=null;siteTitle=null;
   if(retry)retry();
+  if(screen==='home'&&!$('welcome').hidden)renderHomeReading();
+  if(screen==='updates')renderChapterUpdates();
 }
-function accessButton(s,t,c,gate,retry){
-  const page=c&&s===re?'https://recomics.org/manga/'+enc(t.id)+'/'+enc(c.id)+'?page=1':
-    c&&s!==lib&&/^https:\/\//.test(c.id)?c.id:t?publicTitle(s,t):null;
+function siteTitleCard(){
+  if(siteTitle)openTitleCard(siteTitle);
+}
+function showTitleSite(url,t,login=false){
+  if(t&&App.openTitleSite){siteTitle=t;App.openTitleSite(url,login);}
+  else if(login&&App.openLogin)App.openLogin(url);
+  else App.openSite(url);
+}
+function openAccessSite(s,t,c,gate,retry){
+  const page=c?chapterSiteUrl(s,t,c):t?publicTitle(s,t):null;
+  if(s.externalBrowser){App.openBrowser((gate&&t&&publicTitle(s,t))||page||s.ref);return;}
   const age=gate==='age';
   let url=page||(s===re?'https://recomics.org/':s.ref);
   if(!age&&s===shi)url=s.ref+'/login/?next='+enc(new URL(url).pathname);
   if(!age&&s===desu)url=s.ref+'/login/';
   if(!age&&s.name==='ReadManga')url='https://3.grouple.co/internal/auth/login?siteId=1';
-  return action(age?'Подтвердить 18+':'Залогиниться',()=>{
-    returnFromSite=retry;
-    if(!age&&App.openLogin)App.openLogin(workingUrl(url));else App.openSite(workingUrl(url));
-  },'siteLogin');
+  returnFromSite=retry;
+  showTitleSite(workingUrl(url),t,Boolean(gate&&!age));
+}
+function accessButton(s,t,c,gate,retry){
+  const label=s.externalBrowser?'Открыть в браузере':gate==='age'?'Подтвердить 18+':'Залогиниться';
+  return action(label,()=>openAccessSite(s,t,c,gate,retry),'siteLogin');
+}
+function chapterSiteUrl(s,t,c){
+  if(s===lib)return publicTitle(s,t);
+  if(s===re)return 'https://recomics.org/manga/'+enc(t.id)+'/'+enc(c.id)+'?page=1';
+  return s.chapterUrl?.(c)||abs(c.id);
+}
+let siteOpenSequence=0;
+async function openChapterSite(s,t,c,onOpen){
+  const url=chapterSiteUrl(s,t,c);
+  if(s.externalBrowser&&url){App.openBrowser(url);return;}
+  const request=++siteOpenSequence,navigation=navigationVersion;
+  const active=()=>request===siteOpenSequence&&navigation===navigationVersion;
+  try{
+    if(!url)throw Error('Адрес главы отсутствует');
+    const page=await checkedSitePage(url,s.ref);
+    if(!active())return;
+    onOpen();
+    showTitleSite(page.finalUrl,t);
+  }catch(e){
+    if(!active())return;
+    const reason=/HTTP 404\b/.test(e.message)?'Сайт не нашёл эту главу.':message(e);
+    openInfo(c.label+' · '+s.name,body=>{
+      body.append(text('p',reason,'note'));
+      if(e.access&&e.access!=='rights')body.append(accessButton(s,t,c,e.access,()=>openChapterSite(s,t,c,onOpen)));
+    });
+  }
 }
 function chapterSiteButton(s,t,c,retry){
-  const url=s===lib?publicTitle(s,t):s===re?'https://recomics.org/manga/'+enc(t.id)+'/'+enc(c.id)+'?page=1':c.id;
   const token=session;
-  return action('Открыть '+(s===lib?'произведение':'главу')+' на сайте · '+s.name,()=>{
+  const label='Открыть '+(s===lib?'произведение':'главу')+(s.externalBrowser?' в браузере':' на сайте')+' · '+s.name;
+  return action(label,()=>openChapterSite(s,t,c,()=>{
     returnFromSite=usesGroupReader(s.name)?null:()=>{if(session===token&&screen==='reader')retry();};
-    App.openSite(workingUrl(url));
-  });
+  }));
 }
 async function probeChapter(source,c){
   const pages=await source.pages(c);
@@ -990,7 +1591,7 @@ async function probeChapter(source,c){
   const ref=c.readerRef||workingUrl(source===lib?lib.ref:(/^https:/.test(c.id)?c.id:source.ref));
   for(let i=0;i<Math.min(2,pages.length);i++){
     try{await request(pages[i],ref,'image-check');return {page:i+1};}
-    catch(e){if(e.access||i+1===Math.min(2,pages.length))throw e;}
+    catch(e){if(source.mihonKey)markMihonLogin(e);if(e.access||i+1===Math.min(2,pages.length))throw e;}
   }
 }
 function transient(e){
@@ -1030,7 +1631,7 @@ async function appendChapter(snap=null,opening=null){
   if(screen!=='reader'||busy||blocked||next>=selected.rows.length)return;
   const token=session,c=selected.rows[next],{s,t}=selected;busy=true;
   $('strip').querySelector('[data-chapter-fallback]')?.remove();
-  const more=$('more');more.classList.remove('error');more.textContent='Загружаем '+c.label.toLowerCase()+'…';
+  const more=$('more');more.classList.remove('error');more.textContent='Загружаем '+c.label.toLowerCase().replace(/^глава/,'главу')+'…';
   delete more.dataset.networkRetry;
   try{
     const job=warm?.token===token&&warm.c===c?warm:null;
@@ -1045,18 +1646,28 @@ async function appendChapter(snap=null,opening=null){
     },'retryPages');
     retryAll.hidden=true;divider.after(retryAll);
     const first=snap?Math.max(0,Math.min(snap.page||0,pages.length-1)):0;
+    const boxes=[];
     const imageAt=performance.now();
     if(opening?.report)opening.report.pages=Math.round(imageAt-opening.report.started);
-    for(let i=first;i<pages.length;i++){
+    for(let i=0;i<pages.length;i++){
       const box=text('div','','page');box.dataset.i=next;box.dataset.page=i;
-      const img=new Image();img.loading=i===first?'eager':'lazy';img.alt=c.label+', страница '+(i+1);
+      const img=new Image();img.className='pageImage';img.loading=i===first?'eager':'lazy';img.alt=c.label+', страница '+(i+1);
       const url=readerImageUrl(c,pages[i],s);
       let attempt=0;
+      box.loadPage=()=>{
+        if(chapterReader.active)img.loading='eager';
+        if(!attempt)load();
+      };
       function load(){
         box.replaceChildren(img);img.onload=()=>{
           box.classList.add('loaded');
+          if(img.naturalWidth>img.naturalHeight)box.classList.add('widePage');
+          // Вебтун режут на длинные полосы: в «Авто» такая глава читается лентой, даже если формат неизвестен
+          if(!autoShapeChecked&&token===session&&chapterReader.settings.mode==='auto'&&img.naturalHeight>img.naturalWidth*2.2){
+            autoShapeChecked=true;if(chapterReader.setAuto('scroll')&&screen==='reader')changeReaderSettings();
+          }
+          if(chapterReader.current?.dataset.i===box.dataset.i)chapterReader.imageChanged();
           if(snap&&i===first&&token===session){
-            restoreAnchor(box,snap.fraction||0,token);
             if(opening?.report){
               const r=opening.report,now=performance.now();
               r.image=Math.round(now-imageAt);r.total=Math.round(now-r.started);
@@ -1082,7 +1693,10 @@ async function appendChapter(snap=null,opening=null){
             const site=chapterSiteButton(s,t,c,retryPage);site.classList.add('siteFallback');divider.append(text('p','Страница '+(i+1)+' · '+message(reason),'note'),site);
           }
           if(transient(reason))retry.dataset.networkRetry='1';
-          box.replaceChildren(retry,reportButton(s,t,c,i+1,'Загрузка изображения',reason));
+          const details=text('p',message(reason),'pageError');details.setAttribute('role','status');
+          box.replaceChildren(details,retry,reportButton(s,t,c,i+1,'Загрузка изображения',reason));
+          const alternatives=text('div','','pageAlternatives');
+          alternatives.append(otherEdition(c),chapterSiteButton(s,t,c,retryPage));box.append(alternatives);
         };
         img.src=url+'&try='+attempt++;
       }
@@ -1091,8 +1705,13 @@ async function appendChapter(snap=null,opening=null){
         retryAll.textContent='Повторить загрузку страниц · '+failedPages.size;
         attempt=0;load();
       }
-      $('strip').append(box);load();
+      strip.append(box);boxes.push(box);
+      if(!chapterReader.active)box.loadPage();
     }
+    if(chapterReader.active){
+      if(!chapterReader.current)chapterReader.useChapter(boxes,first);
+    }
+    else if(snap)restoreAnchor(boxes[first],snap.fraction||0,token);
     if(job&&warm===job)warm=null;
     next++;more.hidden=next>=selected.rows.length;more.textContent='Следующая глава';
   }catch(e){if(token===session){
@@ -1104,9 +1723,10 @@ async function appendChapter(snap=null,opening=null){
     }
     blocked=true;if(transient(e))more.dataset.networkRetry='1';
     more.classList.add('error');more.textContent=s.name+' · '+c.label+' · '+message(e)+' · Повторить';
-    const b=chapterSiteButton(s,t,c,()=>{blocked=false;appendChapter(snap);});
+    const b=s.externalBrowser&&e.access&&e.access!=='rights'?accessButton(s,t,c,e.access):
+      chapterSiteButton(s,t,c,()=>{blocked=false;appendChapter(snap);});
     const options=text('div','');options.dataset.chapterFallback='1';
-    if(e.access!=='rights')options.append(accessButton(s,t,c,e.access,()=>{if(session===token){blocked=false;appendChapter(snap);}}));
+    if(!s.externalBrowser&&e.access!=='rights')options.append(accessButton(s,t,c,e.access,()=>{if(session===token){blocked=false;appendChapter(snap);}}));
     options.append(b,reportButton(s,t,c,null,'Список страниц',e),otherEdition(c));$('strip').append(options);
   }}
   finally{if(token===session){busy=false;requestAnimationFrame(checkNext);}}
@@ -1116,7 +1736,7 @@ addEventListener('online',()=>{
   if(screen==='reader')for(const retry of $('reader').querySelectorAll('[data-network-retry]'))retry.click();
 });
 function checkNext(){
-  if(screen!=='reader'||busy||blocked||$('more').hidden)return;
+  if(screen!=='reader'||chapterReader.active||busy||blocked||$('more').hidden)return;
   const distance=$('more').getBoundingClientRect().top-innerHeight;
   if(distance<=650)appendChapter();
   else if(distance<=Math.max(1200,innerHeight*2))warmNext();
@@ -1126,8 +1746,7 @@ addEventListener('scroll',checkNext,{passive:true});
 let timer;
 function queueSave(){clearTimeout(timer);timer=setTimeout(save,140);}
 let savedReaderSession=-1,lastSavedPosition='';
-function save(){
-  if(screen!=='reader'||!selected)return;
+function scrollPage(){
   const y=readerTop();
   let node=document.elementFromPoint(innerWidth/2,y)?.closest('.page');
   if(!node){
@@ -1136,18 +1755,26 @@ function save(){
       const r=page.getBoundingClientRect();return r.bottom>y&&r.top<bottom;
     });
   }
+  return node;
+}
+function save(){
+  if(screen!=='reader'||!selected)return;
+  updateFinishTitle();
+  const node=chapterReader.active?chapterReader.current:scrollPage();
   if(!node||!node.classList.contains('loaded'))return;
   const c=selected.rows[Number(node.dataset.i)];const rect=node.getBoundingClientRect();
-  mark={s:selected.s.name,id:selected.t.id,title:selected.t.title,c:c.id,n:c.n,label:c.label,page:Number(node.dataset.page),fraction:Math.max(0,Math.min(0.99,(y-rect.top)/rect.height))};
-  mark.v=c.v;mark.seriesKey=selected.seriesKey||overviewKey;mark.total=selected.pendingTotal??selected.rows.length;
+  const fraction=chapterReader.active?0:Math.max(0,Math.min(0.99,(readerTop()-rect.top)/rect.height));
+  mark={s:selected.s.name,id:selected.t.id,title:selected.t.title,c:c.id,n:c.n,label:c.label,page:Number(node.dataset.page),fraction};
+  mark.v=c.v;mark.seriesKey=selected.seriesKey||searchSeriesKey();mark.total=selected.pendingTotal??selected.rows.length;
   const serialized=JSON.stringify(mark);
   if(session!==savedReaderSession||serialized!==lastSavedPosition){
-    remember(mark);localStorage.setItem('bookmark',serialized);
+    remember(mark);store('bookmark',serialized);
     savedReaderSession=session;lastSavedPosition=serialized;
   }
   setCurrent(Number(node.dataset.i));
 }
-addEventListener('scroll',queueSave,{passive:true});document.addEventListener('visibilitychange',()=>{if(document.hidden)save();});
+addEventListener('scroll',queueSave,{passive:true});
+document.addEventListener('visibilitychange',()=>{if(document.hidden)save();});
 
 const starterTitles=[
   {
@@ -1364,13 +1991,20 @@ function renderGuide(){
     makeStoryCard(box,t,posters[box.childElementCount].cloneNode(true));
   }
 }
+function renderHomePicks(){
+  const posters=$('guidePosters').content.children;
+  $('homePicks').replaceChildren(...starterTitles.slice(0,4).map((story,index)=>{
+    const title=catalogueTitle(story);
+    const pick=action('',()=>searchStory(title),'homePick');
+    const image=posters[index].cloneNode(true);
+    image.loading='lazy';
+    pick.append(image,text('strong',title.title));
+    return pick;
+  }));
+}
 function makeStoryCard(box,raw,image){
     const t=catalogueTitle(raw);
-    const open=()=>{
-      goHome(screen==='recommend'&&box===$('recList'));
-      chosen={...t,names:strings([t.names,titles(knownTitle(t.title)||t)])};
-      $('query').value=t.title;syncClear();$('search').requestSubmit();
-    };
+    const open=()=>searchStory(t,screen==='recommend'&&box===$('recList'));
     const card=text('article','','guideCard');
     const cover=action('',open,'guideCover');
     cover.append(image);
@@ -1382,9 +2016,9 @@ function makeStoryCard(box,raw,image){
     const rating=text('small','','guideRating');
     const meta=text('small','','publication');
     const paint=()=>{const profile=profileFor(t);Object.assign(t,publication(profile.year||t.year,profile.format||t.format));
-      const score=(profile.verified?profile.score:null)??(t.guideId?profile.score:null)??t.catalogScore??profile.score;
+      const score=t.useCatalogScore?t.catalogScore:(profile.verified?profile.score:null)??(t.guideId?profile.score:null)??t.catalogScore??profile.score;
       meta.textContent=metaLine(t);meta.hidden=!meta.textContent;
-      rating.textContent=validVote(score)?scoreText(score):profile.at?'Оценок пока нет':'Проверяем оценку…';
+      rating.textContent=validVote(score)?scoreText(score):t.useCatalogScore||profile.at?'Оценок пока нет':'Проверяем оценку…';
       card.dataset.score=score??'';card.dataset.year=t.year||'';};
     card.refreshProfile=paint;card.story=t;paint();
     info.append(heading,meta,teaser,rating);
@@ -1403,7 +2037,8 @@ function makeStoryCard(box,raw,image){
     return description=>{teaser.textContent=full.textContent=description;toggle.hidden=!description;teaser.hidden=!description||!full.hidden;};
 }
 $('guideToggle').onclick=()=>{show('guide');renderGuide();};
-const recHost='https://shikimori.one';
+// Shikimori переехал: shikimori.one и .me с ноября 2026 не отвечают (таймаут 22 с), API живёт на .io
+const recHost='https://shikimori.io';
 const recDetails=new Map();
 let recVersion=0,recTimer;
 const recActive=v=>v===recVersion&&(screen==='recommend'||recommendationScroll!==null)&&!$('titleMode').hidden;
@@ -1431,7 +2066,12 @@ function searchRecommendations(immediate=false){
   recTimer=setTimeout(async()=>{
     if(!recActive(v))return;recNotice('Ищем произведение…');
     try{
-      const hits=(await recApi('?search='+enc(q)+'&limit=20')).filter(comicKind).slice(0,8);
+      // Поиск Shikimori не сортирует по известности и игнорирует order: берём 50 и ранжируем сами —
+      // совпадение по названию, затем оценка (иначе по «клинок» нет «Клинка, рассекающего демонов»)
+      const term=normalizeTitle(q);
+      const tier=r=>Math.min(...[r.russian,r.name].filter(Boolean).map(normalizeTitle).map(n=>n===term?0:n.startsWith(term)?1:(' '+n).includes(' '+term)?2:3));
+      const hits=(await recApi('?search='+enc(q)+'&limit=50')).filter(comicKind)
+        .map((r,i)=>({r,i,t:tier(r),s:Number(r.score)||0})).sort((a,b)=>a.t-b.t||b.s-a.s||a.i-b.i).map(x=>x.r).slice(0,8);
       if(!recActive(v))return;
       recNotice(hits.length?'Выбери произведение':'Совпадений не найдено');
       if(!hits.length)$('recHints').append(action('Искать «'+q+'» в источниках',()=>{
@@ -1537,29 +2177,208 @@ new IntersectionObserver(entries=>{
 }).observe($('similarMore'));
 $('recClear').onclick=()=>{clearCategories();$('recQuery').value='';searchRecommendations();$('recQuery').focus();};
 let categoryFeed=null;
-const categoryChoices=new Set();
-const categoryOrders=new Set();
-for(const button of $('categorySort').children)button.onclick=()=>{
-  const key=button.dataset.sort;
-  if(categoryOrders.has(key))categoryOrders.delete(key);else categoryOrders.add(key);
-  button.setAttribute('aria-pressed',String(categoryOrders.has(key)));
+const categoryForm=$('categoryFilters');
+const categoryTags=new Map([['tag-897bb76d','Романтика'],['tag-f626cde3','Фэнтези'],['tag-794fbe56','Драма'],
+  ['tag-65c3e2be','Приключения'],['tag-b2cc99f6','Сёнэн'],['tag-c71e5cc0','Повседневность'],['tag-8b857526','Дзёсэй'],
+  ['tag-d52b5e63','Комедия'],['tag-121431c0','Магия'],['tag-41b4b132','ГГ имба'],['tag-386280c1','Боевик'],
+  ['tag-394f730e','Детектив'],['tag-246a4b88','Реинкарнация'],['tag-8e2ba444','Боевые искусства'],
+  ['tag-a68cdc29','Выживание'],['tag-14319722','Игровые элементы'],['tag-c855893e','Гарем']]);
+const categoryChoices=new Map();
+const categoryFormatLabels={MANGA:'манга',MANHWA:'манхва',MANHUA:'маньхуа',WESTERN:'западный комикс',RUMANGA:'руманга'};
+const categoryPresetKey='categoryPresetsV1';
+let categoryPresets=[];
+try{
+  const saved=JSON.parse(localStorage.getItem(categoryPresetKey)||'[]');
+  if(Array.isArray(saved))categoryPresets=saved.filter(p=>typeof p?.name==='string'&&p.settings&&Array.isArray(p.settings.tags));
+}catch{}
+let categoryTagsLoaded=false,categoryTagsLoading=false;
+function renderCategoryTags(){
+  const query=$('categoryTagQuery').value.trim().toLocaleLowerCase('ru').replaceAll('ё','е');
+  const mode=$('categoryTagAction').value;
+  const selected=[...categoryChoices.values()];
+  $('categoryTagCount').textContent=selected.length?' · '+selected.length:'';
+  $('categorySelectedTags').replaceChildren(...selected.map(({id,label,mode})=>{
+    const button=action((mode==='exclude'?'− ':'+ ')+label,()=>{
+      categoryChoices.delete(id);renderCategoryTags();$('categoryTagQuery').focus();
+    },'categoryTag');
+    button.type='button';
+    button.setAttribute('aria-label','Убрать тег «'+label+'»');return button;
+  }));
+  const matches=[...categoryTags].filter(([,label])=>label.toLocaleLowerCase('ru').replaceAll('ё','е').includes(query));
+  $('categoryTags').replaceChildren(...matches.map(([id,label])=>{
+    const pressed=categoryChoices.get(id)?.mode===mode;
+    const button=action(label,()=>{
+      if(pressed)categoryChoices.delete(id);else categoryChoices.set(id,{id,label,mode});
+      renderCategoryTags();
+      $('categoryTags').querySelector('[data-tag="'+id+'"]')?.focus({preventScroll:true});
+    },'categoryTag');
+    button.type='button';
+    button.dataset.tag=id;button.setAttribute('aria-pressed',String(pressed));return button;
+  }));
+  $('categoryTags').hidden=!matches.length;
+  const status=$('categoryTagStatus');
+  status.textContent=categoryTagsLoading?'Загружаем теги…':!$('categoryTagRetry').hidden?'Полный список тегов пока недоступен.':matches.length?'':'Теги не найдены';
+  status.hidden=!status.textContent;
+}
+async function loadCategoryTags(){
+  if(categoryTagsLoaded||categoryTagsLoading)return;
+  categoryTagsLoading=true;$('categoryTagRetry').hidden=true;renderCategoryTags();
+  try{
+    const page=await html(shi.ref+'/catalog/',shi.ref);
+    const tags=page.doc.querySelectorAll('#filter-form input[name="tag"]');
+    if(!tags.length)throw Error('Теги каталога недоступны');
+    for(const input of tags){
+      const label=input.closest('label')?.textContent.trim();
+      if(label&&/^tag-[\da-f]+$/i.test(input.value)&&!categoryTags.has(input.value))categoryTags.set(input.value,label);
+    }
+    categoryTagsLoaded=true;
+  }catch{$('categoryTagRetry').hidden=false;}
+  finally{categoryTagsLoading=false;renderCategoryTags();}
+}
+function categorySettings(){
+  const data=new FormData(categoryForm);
+  return {...Object.fromEntries(data),format:data.getAll('format'),tags:[...categoryChoices.values()]};
+}
+function categorySettingsError(settings){
+  const invalid=[...categoryForm.elements].find(field=>field.validity&&!field.validity.valid);
+  if(invalid){const panel=invalid.closest('details');if(panel)panel.open=true;invalid.reportValidity();return 'Проверь значение поля.';}
+  if(settings.chapters_max!==''&&Number(settings.chapters_min)>Number(settings.chapters_max))return 'Минимум глав должен быть меньше максимума или равен ему.';
+  if(settings.yearMax&&Number(settings.yearMin)>Number(settings.yearMax)){
+    $('categoryMoreFilters').open=true;return 'Начальный год должен быть раньше конечного или совпадать с ним.';
+  }
+  if(settings.hasChapters&&settings.chapters_max==='0'){
+    $('categoryMoreFilters').open=true;return 'Укажи максимум хотя бы в одну главу.';
+  }
+  return '';
+}
+function setCategoryError(message){
+  $('categoryFilterError').textContent=message;
+  $('categoryFilterError').hidden=!message;
+}
+function renderCategoryPresets(selected=''){
+  $('categoryPreset').replaceChildren(new Option('Выбери пресет',''),...categoryPresets.map(p=>new Option(p.name,p.name)));
+  $('categoryPreset').value=selected;
+  $('categoryPresetRemove').disabled=!$('categoryPreset').value;
+}
+function saveCategoryPresets(name){
+  store(categoryPresetKey,JSON.stringify(categoryPresets));renderCategoryPresets(name);
+}
+function categoryPresetNotice(message){
+  $('categoryPresetStatus').textContent=message;
+  $('categoryPresetStatus').hidden=!message;
+}
+function applyCategoryPreset(settings){
+  categoryForm.reset();
+  for(const field of categoryForm.elements){
+    if(!field.name||!Object.hasOwn(settings,field.name))continue;
+    if(field.name==='format')field.checked=settings.format.includes(field.value);
+    else if(field.type==='checkbox')field.checked=Boolean(settings[field.name]);
+    else field.value=settings[field.name];
+  }
+  categoryChoices.clear();
+  for(const tag of settings.tags){
+    if(!/^tag-[\da-f]+$/i.test(tag?.id)||typeof tag.label!=='string'||!['include','exclude'].includes(tag.mode))continue;
+    categoryTags.set(tag.id,tag.label);categoryChoices.set(tag.id,tag);
+  }
+  renderCategoryTags();
+}
+$('categoryGenrePanel').ontoggle=()=>{if($('categoryGenrePanel').open)loadCategoryTags();};
+$('categoryTagQuery').oninput=renderCategoryTags;
+$('categoryTagAction').onchange=renderCategoryTags;
+$('categoryTagRetry').onclick=loadCategoryTags;
+$('categoryPreset').onchange=()=>{
+  const name=$('categoryPreset').value;
+  const preset=categoryPresets.find(p=>p.name===name);
+  if(preset){
+    applyCategoryPreset(preset.settings);$('categoryPreset').value=name;$('categoryPresetName').value=name;
+    setCategoryError('');categoryPresetNotice('Пресет загружен. Нажми «Найти».');
+  }
+  $('categoryPresetRemove').disabled=!preset;
 };
+$('categoryPresetSave').onclick=()=>{
+  const name=$('categoryPresetName').value.trim();
+  const settings=categorySettings(),error=categorySettingsError(settings);
+  if(!name||error){categoryPresetNotice(error||'Введи название пресета.');if(!name)$('categoryPresetName').focus();return;}
+  categoryPresets=[...categoryPresets.filter(p=>p.name!==name),{name,settings}];
+  saveCategoryPresets(name);categoryPresetNotice('Пресет сохранён.');
+};
+$('categoryPresetRemove').onclick=()=>{
+  const name=$('categoryPreset').value;
+  categoryPresets=categoryPresets.filter(p=>p.name!==name);
+  saveCategoryPresets('');$('categoryPresetName').value='';categoryPresetNotice('Пресет удалён.');
+};
+categoryForm.noValidate=true;
+categoryForm.oninput=()=>setCategoryError('');
+categoryForm.onkeydown=event=>{
+  if(event.key!=='Enter')return;
+  if(event.target.id==='categoryTagQuery')event.preventDefault();
+  if(event.target.id==='categoryPresetName'){event.preventDefault();$('categoryPresetSave').click();}
+};
+renderCategoryPresets();
+renderCategoryTags();
 function sortCategoryCards(){
   if(!categoryFeed||screen!=='recommend')return;
-  const box=$('recList'),cards=[...box.children],orders=categoryFeed.orders;
-  const diff=(a,b,key)=>Number(b.dataset[key]||0)-Number(a.dataset[key]||0);
-  const sorted=[...cards].sort((a,b)=>(orders.has('year')?diff(a,b,'year'):0)||(orders.has('rating')?diff(a,b,'score'):0));
+  const key={year:'year',rating:'score'}[categoryFeed.settings.sort];
+  if(!key)return;
+  const box=$('recList'),cards=[...box.children];
+  const sorted=[...cards].sort((a,b)=>Number(b.dataset[key]||0)-Number(a.dataset[key]||0));
   if(sorted.some((c,i)=>c!==cards[i]))box.append(...sorted);
-}
-function shuffleRows(rows){
-  for(let i=rows.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[rows[i],rows[j]]=[rows[j],rows[i]];}
 }
 function resetCategoryFeed(){
   categoryFeed=null;$('categoryMore').hidden=true;
 }
 function clearCategories(){
-  categoryChoices.clear();categoryOrders.clear();for(const b of $('categorySort').children)b.setAttribute('aria-pressed','false');for(const b of $('categoryTags').children)b.setAttribute('aria-pressed','false');
-  $('categorySearch').disabled=true;resetCategoryFeed();
+  categoryForm.reset();categoryChoices.clear();renderCategoryTags();setCategoryError('');
+  $('categoryPresetRemove').disabled=true;categoryPresetNotice('');resetCategoryFeed();
+}
+// «Похожее» с карточки тайтла: находим тайтл на Shikimori по названиям и сразу открываем подборку похожих;
+// не нашли точно — показываем варианты, как в «Что почитать»
+// Тайтл на Shikimori по всем его названиям: русское там часто другое («Система всемогущего дизайнера»)
+const shikiHits=new Map();
+function findShiki(story){
+  const key=normalizeTitle(story.title);
+  if(!shikiHits.has(key))shikiHits.set(key,(async()=>{
+    const keys=new Set(titles(story).map(normalizeTitle));
+    for(const name of titles(story).slice(0,4)){
+      const rows=(await recApi('?search='+enc(name)+'&limit=20')).filter(comicKind);
+      const hit=rows.find(r=>[r.russian,r.name].some(n=>n&&keys.has(normalizeTitle(n))));
+      if(hit)return hit;
+    }
+    return null;
+  })().catch(()=>{shikiHits.delete(key);return null;}));
+  return shikiHits.get(key);
+}
+async function openSimilar(story){
+  show('recommend');clearCategories();$('recQuery').value=story.title;setRecMode('start');
+  $('recHints').replaceChildren();$('recList').replaceChildren();recNotice('Ищем похожее…');
+  const v=++recVersion,hit=await findShiki(story);
+  if(v!==recVersion)return;
+  if(hit){recommendFor(hit);$('recQuery').value=story.title;}else searchRecommendations(true);
+}
+// «Связанные» под карточкой тайтла: только то, что читается в приложении (без аниме и ранобэ)
+const relationOrder=['prequel','sequel','side_story','spin_off','alternative_version','alternative_setting','parent_story','summary','full_story','other'];
+async function loadRelated(story,token){
+  try{
+    const hit=await findShiki(story);if(!hit||token!==overviewToken)return;
+    const rows=(await recApi('/'+hit.id+'/related')).filter(r=>r.manga&&comicKind(r.manga));
+    if(token!==overviewToken||!rows.length)return;
+    const rank=r=>relationOrder.indexOf(String(r.relation).toLowerCase().replace(/[\s-]+/g,'_'))+1||99; // API: «Side Story», «Spin-off»
+    rows.sort((a,b)=>rank(a)-rank(b));
+    const box=$('relatedTitles'),row=text('div','','relatedRow');box.replaceChildren(text('h2','Связанные'),row);
+    for(const r of rows.slice(0,12)){
+      const t={title:recTitle(r.manga),names:[r.manga.name]};
+      const card=action('',()=>searchStory(t),'relatedCard');
+      const cover=r.manga.image?.preview&&!/missing/.test(r.manga.image.preview)?new Image():text('span',t.title.slice(0,1),'missingCover');
+      if(cover instanceof Image){cover.alt='';cover.loading='lazy';cover.src=hintImageUrl(r.manga.image.original||r.manga.image.preview,recHost);
+        cover.onerror=()=>cover.replaceWith(text('span',t.title.slice(0,1),'missingCover'));}
+      // «Клинок, рассекающий демонов: Гайдэн» → «Гайдэн»: общее начало обрезалось бы и скрывало разницу
+      const head=story.title.toLocaleLowerCase('ru'),own=t.title.toLocaleLowerCase('ru').startsWith(head)?t.title.slice(story.title.length).replace(/^[\s:.,—–-]+/,''):'';
+      card.append(cover,text('small',r.relation_russian||'Связано'),text('span',own||t.title));
+      card.setAttribute('aria-label',(r.relation_russian||'Связано')+' · '+t.title);
+      row.append(card);
+    }
+    box.hidden=false;
+  }catch{}
 }
 $('recToggle').onclick=()=>{show('recommend');clearCategories();$('recQuery').value='';searchRecommendations();};
 $('recQuery').oninput=()=>searchRecommendations();
@@ -1574,7 +2393,7 @@ function otherEdition(c){
     const keys=new Set(aliases.map(normalizeTitle));
     const active=()=>session===token&&selected===original&&screen==='reader'&&panel.isConnected;
     let found=0;
-    await Promise.all(sources.filter(s=>s!==original.s&&!s.siteReader).map(async s=>{
+    await Promise.all(enabledSources().filter(s=>s!==original.s&&!s.siteReader).map(async s=>{
       try{
         let hit;
         for(const name of aliases){if(!active())return;hit=(await lookup(s,name)).find(t=>titles(t).some(n=>keys.has(normalizeTitle(n))));if(hit)break;}
@@ -1602,7 +2421,7 @@ function otherEdition(c){
   });
   panel.append(find);return panel;
 }
-const tourSteps=[['menuToggle','Это меню'],['search','Это поиск'],['welcome','Как пользоваться МангаЛентой'],['support','Здесь можно поддержать приложение']];
+const tourSteps=[['menuToggle','Это меню'],['search','Это поиск'],['homeCollectionsHeading','Здесь можно выбрать, что почитать'],['support','Здесь можно поддержать приложение']];
 let tourIndex=-1;
 function positionTour(){
   if(tourIndex<0)return;
@@ -1618,7 +2437,7 @@ function advanceTour(){
   }
   const [target,label]=tourSteps[tourIndex];
   $(target).scrollIntoView({block:'nearest',behavior:'instant'});
-  $('tourLabel').textContent=label;$('tourCount').textContent=(tourIndex+1)+' / 4';
+  $('tourLabel').textContent=label;$('tourCount').textContent=(tourIndex+1)+' / '+tourSteps.length;
   $('walkthrough').classList.toggle('firstStep',tourIndex===0);positionTour();
 }
 if(!localStorage.getItem('menuTourV1')&&!['readingHistory','savedTitles','theme','sourcePins','bookmark'].some(key=>localStorage.getItem(key)!==null)){
@@ -1634,7 +2453,7 @@ function reportButton(source,title,chapter,page,stage,error){
   const button=action('Скопировать отчёт',async()=>{
     const code=String(error?.message||error||'').match(/HTTP\s+(\d{3})/i);
     const reason=code?'HTTP '+code[1]:accessLabels[error?.access]||(error?.siteReader?'Формат читалки сайта':transient(error)?'Ошибка сети':'Не удалось получить страницы');
-    const report=['МангаЛента 0.4.19',source.name,title.title,(chapter.v?'Том '+chapter.v+' · ':'')+chapter.label,page?'Страница '+page:null,stage+' · '+reason].filter(Boolean).join('\n').replace(/https?:\/\/\S+/gi,'[ссылка]');
+    const report=['МангаЛента '+installedRelease,source.name,title.title,(chapter.v?'Том '+chapter.v+' · ':'')+chapter.label,page?'Страница '+page:null,stage+' · '+reason].filter(Boolean).join('\n').replace(/https?:\/\/\S+/gi,'[ссылка]');
     try{await navigator.clipboard.writeText(report);button.textContent='Скопировано';return;}catch{}
     const field=document.createElement('textarea');field.readOnly=true;field.value=report;field.setAttribute('aria-label','Отчёт об ошибке');
     button.after(field);field.focus();field.select();
@@ -1644,25 +2463,45 @@ function reportButton(source,title,chapter,page,stage,error){
   return button;
 }
 
-const categoryTags=[["Романтика", "tag-897bb76d"], ["Фэнтези", "tag-f626cde3"], ["Драма", "tag-794fbe56"], ["Приключения", "tag-65c3e2be"], ["Сёнэн", "tag-b2cc99f6"], ["Повседневность", "tag-c71e5cc0"], ["Дзёсэй", "tag-8b857526"], ["Комедия", "tag-d52b5e63"], ["Магия", "tag-121431c0"], ["ГГ имба", "tag-41b4b132"], ["Боевик", "tag-386280c1"], ["Детектив", "tag-394f730e"], ["Реинкарнация", "tag-246a4b88"], ["Боевые искусства", "tag-8e2ba444"], ["Выживание", "tag-a68cdc29"], ["Игровые элементы", "tag-14319722"]];
-for(const [label,id] of categoryTags){
-  const button=action(label,()=>{
-    if(categoryChoices.has(id))categoryChoices.delete(id);else categoryChoices.add(id);
-    button.setAttribute('aria-pressed',String(categoryChoices.has(id)));
-    $('categorySearch').disabled=!categoryChoices.size;
-    if(!categoryChoices.size&&$('titleMode').hidden){resetCategoryFeed();$('recList').replaceChildren();recNotice('');setRecMode('start');}
-  });
-  button.setAttribute('aria-pressed','false');$('categoryTags').append(button);
-}
-$('categorySearch').onclick=()=>{
+$('categoryReset').onclick=()=>{clearCategories();searchRecommendations();};
+categoryForm.onsubmit=event=>{
+  event.preventDefault();
+  const settings=categorySettings(),error=categorySettingsError(settings);
+  setCategoryError(error);if(error)return;
   clearTimeout(recTimer);++recVersion;$('recQuery').value='';setRecMode('category');$('recQuery').blur();$('recHints').replaceChildren();
   $('recList').replaceChildren();$('categoryMore').hidden=true;
-  categoryFeed={orders:new Set(categoryOrders),sort:categoryOrders.has('year')?'year':categoryOrders.has('rating')?'rating':'popular',tags:[...categoryChoices],page:1,seen:new Set(),pending:[],ended:false,busy:false};
+  $('categoryGenrePanel').open=$('categoryMoreFilters').open=false;
+  const includes=settings.tags.filter(t=>t.mode==='include').map(t=>t.id);
+  const excludes=settings.tags.filter(t=>t.mode==='exclude').map(t=>t.id);
+  // The catalog intersects repeated tags. Union their independently paged results for "any".
+  const groups=settings.tagMatch==='any'&&includes.length>1?includes.map(tag=>[tag]):[includes];
+  const firstYear=Number(settings.yearMin),lastYear=Number(settings.yearMax);
+  const nativeYears=firstYear&&lastYear&&lastYear-firstYear<=5;
+  const years=nativeYears?Array.from({length:lastYear-firstYear+1},(_,i)=>String(lastYear-i)):[''];
+  const base={sort:settings.sort,age_rating:adultSourcesEnabled()?'':'sfw',status:settings.status,
+    type:settings.format.length===1?settings.format[0]:'',
+    chapters_min:settings.hasChapters?Math.max(1,Number(settings.chapters_min)):settings.chapters_min,
+    chapters_max:settings.chapters_max};
+  const catalogFilters=Object.fromEntries(Object.entries(base).filter(([,value])=>value!==''));
+  const queries=years.flatMap(year=>groups.map(tags=>({tags,year,page:1})));
+  categoryFeed={settings,catalogFilters,excludes,queries,nativeYears,seen:new Set(),pending:[],busy:false};
   nextCategoryBatch();
 };
+function catalogChapterAge(card){
+  const chip=card.querySelector('.chapter-meta-chip');
+  if(!chip)return null;
+  const label=chip.lastElementChild?.textContent.trim().toLowerCase()||'';
+  if(/сегодня|только что/.test(label))return 0;
+  if(/вчера/.test(label))return 1;
+  const match=label.match(/(\d+)\s*(минут|час|день|дня|дней|недел|месяц|год|лет)/);
+  if(!match)return null;
+  const days={минут:1/1440,час:1/24,день:1,дня:1,дней:1,недел:7,месяц:30,год:365,лет:365};
+  return Number(match[1])*days[match[2]];
+}
 async function fetchCategoryPage(feed){
-  const params=new URLSearchParams({sort:feed.sort||'popular',page:String(feed.page)});
+  const params=new URLSearchParams({sort:feed.sort||'popular',...feed.catalogFilters,page:String(feed.page)});
   for(const id of feed.tags)params.append('tag',id);
+  for(const id of feed.excludes||[])params.append('exclude_tag',id);
   const page=await html(shi.ref+'/catalog/?'+params,shi.ref);
   const grid=page.doc.querySelector('#manga-grid');
   if(!grid){checkAccess(page.body,page.url);throw Error('Каталог изменился');}
@@ -1672,57 +2511,83 @@ async function fetchCategoryPage(feed){
     if(!title||excludedTitle(title))continue;
     const id=abs(a.getAttribute('href'),page.url);
     const img=a.querySelector('img');
-    
     const badge=a.querySelector('.backdrop-blur-sm');
     const catalogScore=tenPointRating(badge?.querySelector('span:last-child')?.textContent,10);
-    rows.push(catalogueTitle({id,title,catalogScore,...publication(null,a.querySelector('span.truncate')?.textContent),cover:abs(img?.getAttribute('src'),page.url)}));
+    const format=a.querySelector('span.truncate')?.textContent.trim().toLowerCase();
+    const catalogFormat=Object.keys(categoryFormatLabels).find(key=>categoryFormatLabels[key]===format)||
+      (format==='комикс'?'WESTERN':null);
+    rows.push(catalogueTitle({id,title,catalogScore,catalogFormat,chapterAge:catalogChapterAge(a),
+      ...publication(feed.catalogFilters?.year,format==='западный комикс'?'комикс':format),
+      cover:abs(img?.getAttribute('src'),page.url)}));
   }
   const nextMarker=[...grid.querySelectorAll('[hx-vals]'),...page.doc.querySelectorAll('[hx-trigger*="prefetch"][hx-vals]')].some(el=>{
     try{return Number(JSON.parse(el.getAttribute('hx-vals')).page)===feed.page+1;}catch{return false;}
   });
-  const totalText=grid.previousElementSibling?.textContent||'';
-  const total=Number(totalText.match(/Найдено:\s*([\d\s ]+)/i)?.[1]?.replace(/\s/g,''));
-  return {rows,nextMarker,total};
+  return {rows,nextMarker};
+}
+function matchesCategoryLibrary(row,mode){
+  if(!mode)return true;
+  const shelf=savedTitles[savedIndex(row)]?.shelf;
+  if(mode==='planned')return shelf==='Буду читать';
+  if(mode==='hideFinished')return ![completedShelf,'Дроп'].includes(shelf);
+  return !['Читаю',completedShelf,'Дроп'].includes(shelf)&&!latestReading(row);
+}
+async function categoryMatches(rows,feed,active){
+  const {settings,seen,nativeYears}=feed;
+  const matches=rows.filter(row=>!seen.has(row.id)
+    &&(settings.format.length<2||settings.format.includes(row.catalogFormat))
+    &&(!Number(settings.ratingMin)||row.catalogScore>=Number(settings.ratingMin))
+    &&(!settings.freshness||(row.chapterAge!=null&&row.chapterAge<=Number(settings.freshness)))
+    &&matchesCategoryLibrary(row,settings.library));
+  if(nativeYears||!(settings.yearMin||settings.yearMax))return matches;
+  const ranged=[];
+  for(let i=0;i<matches.length&&active();i+=4){
+    const batch=matches.slice(i,i+4);
+    await Promise.all(batch.map(async row=>{row.catalogDetails=await readCatalogStory(row);}));
+    ranged.push(...batch.filter(row=>{
+      const year=row.catalogDetails.year;
+      if(year)row.year=year;
+      return year&&(!settings.yearMin||year>=Number(settings.yearMin))&&(!settings.yearMax||year<=Number(settings.yearMax));
+    }));
+  }
+  return ranged;
 }
 async function nextCategoryBatch(){
   const feed=categoryFeed;
   if(!feed||feed.busy||screen!=='recommend')return;
   const active=()=>categoryFeed===feed&&(screen==='recommend'||recommendationScroll!==null);
   feed.busy=true;$('categoryMore').hidden=true;recNotice('Подбираем по категориям…');
+  const box=$('recList');
+  const advance=()=>feed.queries.some(query=>!query.ended);
   try{
-    while(feed.pending.length<10&&!feed.ended){
-      let page;
-      if(feed.pageOrder){
-        const number=feed.pageOrder[0];
-        page=number===1?feed.firstPage:await fetchCategoryPage({...feed,page:number});
-        feed.pageOrder.shift();
-      }else{
-        page=await fetchCategoryPage(feed);
-        if(!feed.orders.size&&feed.page===1&&page.nextMarker&&page.total>page.rows.length&&page.rows.length){
-          feed.firstPage=page;
-          feed.pageOrder=Array.from({length:Math.ceil(page.total/page.rows.length)},(_,i)=>i+1);
-          shuffleRows(feed.pageOrder);continue;
-        }
-      }
+    // Bound a single batch even when local filters reject many catalog entries.
+    const pageLimit=!feed.nativeYears&&(feed.settings.yearMin||feed.settings.yearMax)?2:4;
+    for(let i=0;i<pageLimit&&feed.pending.length<10&&advance();i++){
+      const query=feed.queries.find(q=>!q.ended);
+      const catalogFilters=query.year?{...feed.catalogFilters,year:query.year}:feed.catalogFilters;
+      const {rows,nextMarker}=await fetchCategoryPage({...query,catalogFilters,excludes:feed.excludes});
       if(!active())return;
-      const {rows,nextMarker}=page;
-      if(!feed.orders.size)shuffleRows(rows);
-      for(const row of rows)if(!feed.seen.has(row.id)){feed.seen.add(row.id);feed.pending.push(row);}
-      feed.page++;feed.ended=feed.pageOrder?!feed.pageOrder.length:!nextMarker;
+      const matches=await categoryMatches(rows,feed,active);
+      if(!active())return;
+      for(const row of matches)if(!feed.seen.has(row.id)){feed.seen.add(row.id);feed.pending.push(row);}
+      query.page++;query.ended=!nextMarker||!rows.length;
+      feed.queries.push(...feed.queries.splice(feed.queries.indexOf(query),1));
     }
+    const before=box.childElementCount;
     for(const r of feed.pending.splice(0,10)){
       const image=new Image();image.alt='';image.loading='lazy';
       if(r.cover)image.src=hintImageUrl(r.cover,shi.ref);
       image.onerror=()=>image.replaceWith(text('span',r.title.slice(0,1),'missingCover'));
-      const update=makeStoryCard($('recList'),{...r,hintCover:hintImageUrl(r.cover,shi.ref),description:'Загружаем описание…'},image);
-      const card=$('recList').lastElementChild;card.hydrate=()=>hydrateCatalogCard(r,card,update);
+      const update=makeStoryCard(box,{...r,useCatalogScore:true,hintCover:hintImageUrl(r.cover,shi.ref),description:'Загружаем описание…'},image);
+      const card=box.lastElementChild;card.hydrate=()=>hydrateCatalogCard(r,card,update);
     }
-    sortCategoryCards();const count=$('recList').childElementCount;
-    recNotice(count?'По категориям · '+count:'По выбранным категориям ничего не найдено.');
-    $('categoryMore').textContent='Ещё 10';$('categoryMore').hidden=feed.ended&&!feed.pending.length;
-
+    const more=advance()||feed.pending.length>0;
+    sortCategoryCards();const count=box.childElementCount;
+    recNotice(count?'Показано · '+count:more?'На этих страницах совпадений пока нет.':'По выбранным фильтрам ничего не найдено.');
+    $('categoryMore').textContent=count>before?'Ещё 10':'Искать дальше';
+    $('categoryMore').hidden=!more;
   }catch{
-    if(active()){recNotice('Не удалось загрузить подборку.');$('categoryMore').textContent='Повторить';$('categoryMore').hidden=false;}
+    if(active()){recNotice('Не удалось загрузить подборку · '+message(e));$('categoryMore').textContent='Повторить';$('categoryMore').hidden=false;}
   }finally{feed.busy=false;}
 }
 $('categoryMore').onclick=nextCategoryBatch;
@@ -1844,10 +2709,16 @@ async function moreTop(){
 }
 async function hydrateCatalogCard(row,card,update){
   try{
-    const page=await html(row.id,shi.ref);
-    Object.assign(card.story,shiPublication(page));card.story.catalogScore??=shiScore(page);card.refreshProfile();
-    sortCategoryCards();update(page.doc.querySelector('[x-ref="descDesktop"],[x-ref="descMobile"]')?.textContent.trim()||'Описание пока отсутствует.');
+    const details=row.catalogDetails||await readCatalogStory(row);
+    for(const field of ['year','format','releaseStatus'])if(details[field])card.story[field]=details[field];
+    card.story.catalogScore??=details.rating;card.refreshProfile();
+    sortCategoryCards();update(details.description||'Описание пока отсутствует.');
   }catch{update('Не удалось загрузить описание.');}
+}
+async function readCatalogStory(row){
+  const page=await html(row.id,shi.ref);
+  return {...shiPublication(page),rating:shiScore(page),
+    description:page.doc.querySelector('[x-ref="descDesktop"],[x-ref="descMobile"]')?.textContent.trim()};
 }
 async function loadTop(){
   show('top');
@@ -1885,7 +2756,7 @@ for(const button of document.querySelectorAll('.faqButton')){
   };
 }
 
-const installedRelease='1.0.3';
+const installedRelease='1.1.0';
 let releaseChecked=0,releasePending=null,releaseDigest=null,releaseBytes=0;
 function newerRelease(tag){
   const parse=v=>/^v?(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\.(0|[1-9]\d*))?$/.exec(v)?.slice(1).map(n=>Number(n||0));
@@ -1921,3 +2792,27 @@ $('releaseUpdate').onclick=()=>{
 };
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)checkRelease();});
 setTimeout(checkRelease,1200);
+let mihonSourcesReady=false;
+const mihonReady=initMihonSources().finally(()=>{mihonSourcesReady=true;});
+$('extensionsToggle').onclick=openMihon;
+$('mihonInstalledTab').onclick=()=>setMihonTab('installed');
+$('mihonCatalogTab').onclick=()=>setMihonTab('catalog');
+$('mihonBrowsePopular').onclick=()=>openMihonBrowse(mihonBrowseState?.source);
+$('mihonBrowseLatest').onclick=()=>openMihonBrowse(mihonBrowseState?.source,true);
+$('mihonBrowseMore').onclick=loadMihonBrowsePage;
+$('mihonRepoForm').onsubmit=event=>{
+  event.preventDefault();
+  const url=$('mihonRepoUrl').value;if(url.trim())mihonTask(()=>addMihonRepository(url));
+};
+$('mihonRepoRefresh').onclick=()=>mihonTask(refreshMihonCatalog);
+$('mihonCatalogQuery').oninput=renderMihonCatalog;
+for(const id of ['mihonLanguage','mihonContent','mihonAvailability'])$(id).onchange=renderMihonCatalog;
+for(const link of document.querySelectorAll('[data-home-link]'))link.onclick=()=>$(link.dataset.homeLink).click();
+renderHomeReading();
+renderHomePicks();
+if(tourIndex>=0)positionTour();
+updateChapterCount();
+function refreshVisibleUpdates(){if(!document.hidden)refreshChapterUpdates();}
+document.addEventListener('visibilitychange',refreshVisibleUpdates);
+setInterval(refreshVisibleUpdates,chapterRefreshInterval);
+refreshVisibleUpdates();
